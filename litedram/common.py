@@ -238,6 +238,8 @@ class PhySettings(Settings):
             read_leveling: bool = False,
             is_clam_shell: bool = False,
             with_dm: bool = True,
+            is_pim: bool = False,
+            pim_cmd_width: int = 24,
         ):
         if strobes is None:
             strobes = databits // 8
@@ -268,9 +270,11 @@ class PhySettings(Settings):
         self.set_attributes(locals())
 
 class GeomSettings(Settings):
-    def __init__(self, bankbits, rowbits, colbits):
+    def __init__(self, bankbits, rowbits, colbits, is_pim=False, pim_cmd_width=24):
         self.set_attributes(locals())
         self.addressbits = max(rowbits, colbits)
+        self.is_pim = is_pim
+        self.pim_cmd_width = pim_cmd_width
 
 
 class TimingSettings(Settings):
@@ -279,13 +283,33 @@ class TimingSettings(Settings):
     # DRAM's mode register; when None, the init sequence falls back to tWR*nphases. nCCD is tCCD in
     # DRAM clocks (RU(tCCD/tCK), tCCD_L on DDR4, programmed in MR6); when None, tCCD*nphases. tRTP is
     # the READ to PRECHARGE delay (None: not enforced).
-    def __init__(self, tRP, tRCD, tWR, tWTR, tREFI, tRFC, tFAW, tCCD, tRRD, tRC, tRAS, tZQCS, nWR=None, tRTP=None, nCCD=None):
+    def __init__(self, tRP, tRCD, tWR, tWTR, tREFI, tRFC, tFAW, tCCD, tRRD, tRC, tRAS, tZQCS,
+                 nWR=None, tRTP=None, nCCD=None,
+                 tRCDRD=None, tRCDWR=None, tRCDRDMAC=None, tRCDEWMUL=None, tRCDRDAF=None, tRCDRDCP=None, tRCDWRCP=None,
+                 tCCDS=None, tCCDL=None, tCLREG=None, tCLGB=None, tCWLREG=None, tCWLGB=None, tWPRE=None,
+                 tMODCH=None, tMACLAT=None, tAFLAT=None, tEWMULLAT=None):
         self.set_attributes(locals())
+# PIM ISA Definitions -----------------------------------------------------------------------
+
+class PIMOp:
+    INVALID   = 0x0
+    NOP       = 0x1
+    WR_SBK    = 0x2
+    RD_SBK    = 0x3
+    WR_ABK    = 0x4
+    COPY_BKGB = 0x5
+    COPY_GBBK = 0x6
+    WR_BIAS   = 0x7
+    RD_MAC    = 0x8
+    WR_GB     = 0x9
+    MAC_ABK   = 0xA
+    EW_MUL    = 0xB
+    AF        = 0xC
 
 # Layouts/Interface --------------------------------------------------------------------------------
 
-def cmd_layout(address_width):
-    return [
+def cmd_layout(address_width, is_pim=False, pim_cmd_width=24):
+    layout = [
         ("valid",            1, DIR_M_TO_S),
         ("ready",            1, DIR_S_TO_M),
         ("we",               1, DIR_M_TO_S),
@@ -295,6 +319,11 @@ def cmd_layout(address_width):
         ("wdata_ready",      1, DIR_S_TO_M),
         ("rdata_valid",      1, DIR_S_TO_M)
     ]
+    if is_pim:
+        layout += [
+            ("pim_cmd", pim_cmd_width, DIR_M_TO_S),
+        ]
+    return layout
 
 def data_layout(data_width):
     return [
@@ -303,21 +332,32 @@ def data_layout(data_width):
         ("rdata",       data_width, DIR_S_TO_M)
     ]
 
-def cmd_request_layout(a, ba):
-    return [
+def cmd_request_layout(a, ba, is_pim=False, pim_cmd_width=24):
+    layout = [
         ("a",     a),
         ("ba",   ba),
         ("cas",   1),
         ("ras",   1),
         ("we",    1)
     ]
+    if is_pim:
+        layout += [
+            ("pim_cmd", pim_cmd_width),
+            ("is_all_banks", 1)  # For *_ABK commands, ACTAB, PREA, etc.
+        ]
+    return layout
 
-def cmd_request_rw_layout(a, ba):
-    return cmd_request_layout(a, ba) + [
+def cmd_request_rw_layout(a, ba, is_pim=False, pim_cmd_width=24):
+    layout = cmd_request_layout(a, ba, is_pim, pim_cmd_width) + [
         ("is_cmd", 1),
         ("is_read", 1),
         ("is_write", 1)
     ]
+    if is_pim:
+        layout += [
+            ("is_pim_compute_cmd", 1)  # For PIM compute commands, e.g., MAC_ABK, EW_MUL, AF, etc, where the command is not a read/write (no DQ data involved) 
+        ]
+    return layout
 
 
 class LiteDRAMInterface(Record):
@@ -329,18 +369,23 @@ class LiteDRAMInterface(Record):
         self.nbanks   = settings.phy.nranks*(2**settings.geom.bankbits)
         self.nranks   = settings.phy.nranks
         self.settings = settings
+        self.is_pim = settings.geom.is_pim
+        self.pim_cmd_width = settings.geom.pim_cmd_width
 
-        layout = [("bank"+str(i), cmd_layout(self.address_width)) for i in range(self.nbanks)]
+        layout = [("bank"+str(i), cmd_layout(self.address_width, is_pim=self.is_pim, pim_cmd_width=self.pim_cmd_width)) for i in range(self.nbanks)]
         layout += data_layout(self.data_width)
         Record.__init__(self, layout)
 
 # Ports --------------------------------------------------------------------------------------------
 
-def cmd_description(address_width):
-    return [
+def cmd_description(address_width, is_pim=False, pim_cmd_width=24):
+    desc = [
         ("we",               1), # Write (1) or Read (0).
         ("addr", address_width)  # Address (in Controller's words).
     ]
+    if is_pim:
+        desc += [("pim_cmd", pim_cmd_width)]
+    return desc
 
 def wdata_description(data_width):
     return [
@@ -352,13 +397,13 @@ def rdata_description(data_width):
     return [("data", data_width)] # Read Data.
 
 class LiteDRAMNativePort(Settings):
-    def __init__(self, mode, address_width, data_width, clock_domain="sys", id=0):
+    def __init__(self, mode, address_width, data_width, clock_domain="sys", id=0, is_pim=False, pim_cmd_width=24):
         self.set_attributes(locals())
 
         self.flush = Signal()
         self.lock  = Signal()
 
-        self.cmd   = stream.Endpoint(cmd_description(address_width))
+        self.cmd   = stream.Endpoint(cmd_description(address_width, is_pim=is_pim, pim_cmd_width=pim_cmd_width))
         self.wdata = stream.Endpoint(wdata_description(data_width))
         self.rdata = stream.Endpoint(rdata_description(data_width))
 
@@ -380,6 +425,30 @@ class LiteDRAMNativePort(Settings):
                 return self.cmd.addr[cba_upper:]
         else:
             return self.cmd.addr[:cba_shift]
+
+    def get_pim_cmd(self):
+        return self.cmd.pim_cmd
+    
+    def get_llm_mode(self):
+        return self.cmd.pim_cmd[23]
+
+    def get_uop(self):
+        return self.cmd.pim_cmd[19:23]
+
+    def get_gb(self):
+        return self.cmd.pim_cmd[13:19]
+
+    def get_regid(self):
+        return self.cmd.pim_cmd[8:13]
+
+    def get_laneid(self):
+        return self.cmd.pim_cmd[4:8]
+
+    def get_opid(self):
+        return self.cmd.pim_cmd[3:4]
+
+    def get_afid(self):
+        return self.cmd.pim_cmd[0:3]
 
     def connect(self, port):
         return [
@@ -403,7 +472,7 @@ class LiteDRAMNativeReadPort(LiteDRAMNativePort):
 # Timing Controllers -------------------------------------------------------------------------------
 
 class tXXDController(Module):
-    def __init__(self, txxd):
+    def __init__(self, txxd, max_txxd=None):
         self.valid = valid = Signal()
         self.ready = ready = Signal(reset=txxd is None)
         ready.attr.add("no_retiming")
@@ -411,7 +480,8 @@ class tXXDController(Module):
         # # #
 
         if txxd is not None:
-            count = Signal(max=max(txxd, 2))
+            max_val = max_txxd if max_txxd is not None else txxd
+            count = Signal(max=max(max_val, 2))
             self.sync += \
                 If(valid,
                     count.eq(txxd - 1),

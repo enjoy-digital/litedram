@@ -153,9 +153,13 @@ class LPDDR5PHY(Module, AutoCSR):
         Use MASKED-WRITE commands if True else use WRITE commands (data masking will not work).
     wck_ck_ratio : 2 or 4
         Specifies the WCK:CK ratio used.
+    is_pim : bool
+        Indicates if the PHY is for a PIM (Processing-In-Memory) device.
+    pim_cmd_width : int
+        Width of the PIM command.
     """
     def __init__(self, pads, *, ck_freq, phytype, ser_latency, des_latency, cmd_delay=None,
-            masked_write=True, wck_ck_ratio=2, csr_cdc=None):
+            masked_write=True, wck_ck_ratio=2, csr_cdc=None, is_pim=False, pim_cmd_width=24):
         self.pads        = pads
         self.memtype     = memtype     = "LPDDR5"
         self.nranks      = nranks      = 1 if not hasattr(pads, "cs_n") else len(pads.cs_n)
@@ -233,12 +237,15 @@ class LPDDR5PHY(Module, AutoCSR):
             cmd_delay     = cmd_delay,
             bitslips      = 8,
             with_dm       = masked_write,
+            is_pim        = is_pim,
+            pim_cmd_width = pim_cmd_width,
         )
         self.settings.wck_ck_ratio  = wck_ck_ratio
 
         # DFI Interface ----------------------------------------------------------------------------
         self.dfi = dfi = DFIInterface(
-            addressbits, bankbits, nranks, self.settings.dfi_databits, nphases)
+            addressbits, bankbits, nranks, self.settings.dfi_databits, nphases, 
+            is_pim=self.settings.is_pim, pim_cmd_width=self.settings.pim_cmd_width)
 
         # # #
 

@@ -30,7 +30,9 @@ class LiteDRAMCore(Module, AutoCSR):
             nranks        = phy.settings.nranks,
             databits      = phy.settings.dfi_databits,
             nphases       = phy.settings.nphases,
-            is_clam_shell = phy.settings.is_clam_shell)
+            is_clam_shell = phy.settings.is_clam_shell,
+            is_pim        = geom_settings.is_pim,
+            pim_cmd_width = geom_settings.pim_cmd_width)
         self.comb += self.dfii.master.connect(phy.dfi)
 
         phy_settings = phy.settings

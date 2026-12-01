@@ -13,8 +13,8 @@ from litedram.common import PhySettings
 from litedram.phy.utils import Serializer, Deserializer
 
 
-def phase_cmd_description(addressbits, bankbits, nranks):
-    return [
+def phase_cmd_description(addressbits, bankbits, nranks, is_pim=False, pim_cmd_width=24):
+    desc = [
         ("address", addressbits, DIR_M_TO_S),
         ("bank",       bankbits, DIR_M_TO_S),
         ("cas_n",             1, DIR_M_TO_S),
@@ -26,6 +26,12 @@ def phase_cmd_description(addressbits, bankbits, nranks):
         ("reset_n",           1, DIR_M_TO_S),
         ("act_n",             1, DIR_M_TO_S)
     ]
+    if is_pim:
+        desc += [
+            ("pim_cmd", pim_cmd_width, DIR_M_TO_S),
+            ("is_all_banks",        1, DIR_M_TO_S)
+        ]
+    return desc
 
 
 def phase_wrdata_description(databits):
@@ -44,16 +50,16 @@ def phase_rddata_description(databits):
     ]
 
 
-def phase_description(addressbits, bankbits, nranks, databits):
-    r = phase_cmd_description(addressbits, bankbits, nranks)
+def phase_description(addressbits, bankbits, nranks, databits, is_pim=False, pim_cmd_width=24):
+    r = phase_cmd_description(addressbits, bankbits, nranks, is_pim=is_pim, pim_cmd_width=pim_cmd_width)
     r += phase_wrdata_description(databits)
     r += phase_rddata_description(databits)
     return r
 
 
 class Interface(Record):
-    def __init__(self, addressbits, bankbits, nranks, databits, nphases=1):
-        layout = [("p"+str(i), phase_description(addressbits, bankbits, nranks, databits)) for i in range(nphases)]
+    def __init__(self, addressbits, bankbits, nranks, databits, nphases=1, is_pim=False, pim_cmd_width=24):
+        layout = [("p"+str(i), phase_description(addressbits, bankbits, nranks, databits, is_pim=is_pim, pim_cmd_width=pim_cmd_width)) for i in range(nphases)]
         Record.__init__(self, layout)
         self.phases = [getattr(self, "p"+str(i)) for i in range(nphases)]
         for p in self.phases:

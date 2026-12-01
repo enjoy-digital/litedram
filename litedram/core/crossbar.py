@@ -71,6 +71,8 @@ class LiteDRAMCrossbar(Module):
         self.cmd_buffer_depth = controller.settings.cmd_buffer_depth
         self.read_latency     = controller.settings.phy.read_latency + 1
         self.write_latency    = controller.settings.phy.write_latency + 1
+        self.is_pim           = controller.is_pim
+        self.pim_cmd_width    = controller.pim_cmd_width
 
         self.bank_bits = log2_int(self.nbanks, False)
         self.rank_bits = log2_int(self.nranks, False)
@@ -91,7 +93,10 @@ class LiteDRAMCrossbar(Module):
             address_width = self.rca_bits + self.bank_bits - self.rank_bits,
             data_width    = self.controller.data_width,
             clock_domain  = "sys",
-            id            = len(self.masters))
+            id            = len(self.masters),
+            is_pim        = self.is_pim,
+            pim_cmd_width = self.pim_cmd_width
+        )
         self.masters.append(port)
 
         # Clock domain crossing --------------------------------------------------------------------
@@ -101,7 +106,10 @@ class LiteDRAMCrossbar(Module):
                 address_width = port.address_width,
                 data_width    = port.data_width,
                 clock_domain  = clock_domain,
-                id            = port.id)
+                id            = port.id,
+                is_pim        = port.is_pim,
+                pim_cmd_width = port.pim_cmd_width
+            )
             self.submodules += LiteDRAMNativePortCDC(new_port, port)
             port = new_port
 
@@ -116,7 +124,10 @@ class LiteDRAMCrossbar(Module):
                 address_width = port.address_width + addr_shift,
                 data_width    = data_width,
                 clock_domain  = clock_domain,
-                id            = port.id)
+                id            = port.id,
+                is_pim        = port.is_pim,
+                pim_cmd_width = port.pim_cmd_width
+            )
             self.submodules += ClockDomainsRenamer(clock_domain)(
                 LiteDRAMNativePortConverter(new_port, port, reverse))
             port = new_port
@@ -137,6 +148,34 @@ class LiteDRAMCrossbar(Module):
         cba_shift = cba_shifts[controller.settings.address_mapping]
         m_ba      = [m.get_bank_address(self.bank_bits, cba_shift)for m in self.masters]
         m_rca     = [m.get_row_column_address(self.bank_bits, self.rca_bits, cba_shift) for m in self.masters]
+        if self.is_pim:
+            m_pim_cmd = [m.get_pim_cmd() for m in self.masters]
+
+        # Custom logic to mux bank based on if_pim if (not sbk cmd & llm_mode) then always route to bank 0 else route based on bank address
+        # In is_pim there are three types of commands:
+        # 1. Normal commands (read/write) - these should be routed based on bank address
+        # 2. LLM_MODE single bank commands WR_SBK, RD_SBK, COPY_GBBK, COPY_BKGB - these should be routed based on their bank address
+        # 3. LLM_MODE non-single bank commands - these should be deterministically routed to bank 0. In that case bank 0 acts as a "channel-wide" sequencer.
+        if self.is_pim:
+            pim_m_ba = []
+            for master, ba in zip(self.masters, m_ba):
+                is_sbk_cmd = Signal()
+                muxed_ba = Signal.like(ba)
+                self.comb += [
+                    is_sbk_cmd.eq(
+                        (master.get_uop() == PIMOp.WR_SBK)    | 
+                        (master.get_uop() == PIMOp.RD_SBK)    |
+                        (master.get_uop() == PIMOp.COPY_GBBK) |
+                        (master.get_uop() == PIMOp.COPY_BKGB)
+                    ),
+                    If(master.get_llm_mode() & ~is_sbk_cmd, 
+                       muxed_ba.eq(0)
+                    ).Else(
+                        muxed_ba.eq(ba)
+                    )
+                ]
+                pim_m_ba.append(muxed_ba)
+            m_ba = pim_m_ba
 
         master_readys       = [0]*nmasters
         master_wdata_readys = [0]*nmasters
@@ -172,6 +211,11 @@ class LiteDRAMCrossbar(Module):
                 bank.we.eq(Array(self.masters)[arbiter.grant].cmd.we),
                 bank.valid.eq(Array(bank_requested)[arbiter.grant])
             ]
+            if self.is_pim:
+                self.comb += [
+                    bank.pim_cmd.eq(Array(m_pim_cmd)[arbiter.grant])
+                ]
+
             master_readys = [master_ready | ((arbiter.grant == nm) & bank_selected[nm] & bank.ready)
                 for nm, master_ready in enumerate(master_readys)]
             master_wdata_readys = [master_wdata_ready | ((arbiter.grant == nm) & bank.wdata_ready)

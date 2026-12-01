@@ -80,6 +80,15 @@ class BankMachine(Module):
     only one row of one of its banks is kept open at a time: a request to another bank of the
     machine closes the open row first (precharge or auto-precharge). The timings it enforces are
     then shared by its banks (conservative).
+    In PIM mode (is_pim=True):
+     - Single-Bank commands (WR_SBK, RD_SBK, COPY_BKGB, COPY_GBBK) operate locally
+       on their target BankMachine (bank0..bank15).
+     - All-Bank commands (WR_ABK, MAC_ABK, EW_MUL) and No-Bank commands (NOP,
+       WR_BIAS, RD_MAC, WR_GB, AF) are routed by the Crossbar to BankMachine 0.
+     - BankMachine 0 coordinates All-Bank prerequisite commands (PREA, ACTAB) by
+       checking aggregated status inputs from all 16 banks and broadcasting
+       row/timer state updates back to all 16 banks via LiteDRAMController.
+
 
     Parameters
     ----------
@@ -106,41 +115,115 @@ class BankMachine(Module):
         Indicates that refresh needs to be done, connects to Refresher.cmd.valid
     refresh_gnt : Signal(), out
         Indicates that refresh permission has been granted, satisfying timings
+    row_opened : Signal(), out
+        Indicates that a row is currently opened in this bank
+    row : Signal(settings.geom.rowbits), out
+        Current opened row in this bank
+    target_row : Signal(settings.geom.rowbits), out
+        Row that is being requested by the current command
+    pre_ready : Signal(), out
+        Indicates that the bank is ready to be precharged (tWTP/tRTP/tRAS satisfied)
+    act_ready : Signal(), out
+        Indicates that the bank is ready to be activated (tRC satisfied)
+    bcast_open : Signal(), out
+        for bank machine 0: Pulses when ACTAB is accepted, broadcast to all banks through LiteDRAMController
+    bcast_close : Signal(), out
+        for bank machine 0: Pulses when PREA is accepted, broadcast to all banks through LiteDRAMController
+    bcast_wtp : Signal(), out
+        for bank machine 0: Pulses when WR_ABK/EW_MUL is accepted, broadcast to all banks through LiteDRAMController
+    bcast_rtp : Signal(), out
+        for bank machine 0: Pulses when MAC_ABK/EW_MUL is accepted, broadcast to all banks through LiteDRAMController
+    all_banks_open : Signal(), in
+        Indicates that bank machine 0 broadcasted ACTAB
+    all_banks_close : Signal(), in
+        Indicates that bank machine 0 broadcasted PREA
+    all_banks_row : Signal(settings.geom.rowbits), in
+        Row that bank machine 0 broadcasted to all banks
+    all_banks_wtp : Signal(), in
+        Indicates that bank machine 0 broadcasted WR_ABK/EW_MUL
+    all_banks_rtp : Signal(), in
+        Indicates that bank machine 0 broadcasted MAC_ABK/EW_MUL
+    all_banks_row_opened : Signal(), in
+        Indicates that a row is currently opened in all banks
+    any_bank_row_opened : Signal(), in
+        Indicates that a row is currently opened in any bank
+    all_banks_row_hit : Signal(), in
+        Indicates that the row opened in all banks is the same as the target row
+    all_banks_pre_ready : Signal(), in
+        Indicates that all banks are ready to be precharged (tWTP/tRTP/tRAS satisfied in all banks)
+    all_banks_act_ready : Signal(), in
+        Indicates that all banks are ready to be activated (tRC satisfied in all banks)
     cmd : Endpoint(cmd_request_rw_layout)
         Stream of commands to the Multiplexer
     """
     def __init__(self, n, address_width, address_align, nranks, settings, nbanks=1):
         assert nbanks >= 1 and (nbanks & (nbanks - 1)) == 0
         assert n % nbanks == 0
+        is_pim = settings.geom.is_pim
+        pim_cmd_width = settings.geom.pim_cmd_width
         shared = (nbanks > 1)
-        self.req = req = Record(cmd_layout(address_width))
+        assert not (is_pim and shared), "Shared BankMachine (nbanks > 1) is not supported in PIM mode"
+
+        self.req = req = Record(cmd_layout(address_width, is_pim=is_pim, pim_cmd_width=pim_cmd_width))
         self.reqs = [req]
         if shared:
-            self.reqs = reqs = [Record(cmd_layout(address_width)) for i in range(nbanks)]
+            self.reqs = reqs = [Record(cmd_layout(address_width, is_pim=is_pim, pim_cmd_width=pim_cmd_width)) for i in range(nbanks)]
         self.refresh_req = refresh_req = Signal()
         self.refresh_gnt = refresh_gnt = Signal()
 
         a  = settings.geom.addressbits
         ba = settings.geom.bankbits + log2_int(nranks)
-        self.cmd = cmd = stream.Endpoint(cmd_request_rw_layout(a, ba))
+        self.cmd = cmd = stream.Endpoint(cmd_request_rw_layout(a, ba, is_pim=is_pim, pim_cmd_width=pim_cmd_width))
+
+        # Inter-Bank Coordination Signals (wired in LiteDRAMController) ----------------------------
+        # 1. Local bank status outputs (from each BankMachine 0..15 to Controller):
+        self.row_opened = row_opened = Signal()
+        self.row        = row        = Signal(settings.geom.rowbits)
+        self.target_row = target_row = Signal(settings.geom.rowbits)
+        self.pre_ready  = pre_ready  = Signal()
+        self.act_ready  = act_ready  = Signal()
+
+        # 2. All-Bank broadcast outputs (driven by BankMachine 0 when executing ABK commands):
+        self.bcast_open  = bcast_open  = Signal() # Pulses when ACTAB is accepted
+        self.bcast_close = bcast_close = Signal() # Pulses when PREA is accepted
+        self.bcast_wtp   = bcast_wtp   = Signal() # Pulses when WR_ABK / EW_MUL is accepted
+        self.bcast_rtp   = bcast_rtp   = Signal() # Pulses when MAC_ABK / EW_MUL is accepted
+
+        # 3. All-Bank broadcast & aggregated status inputs (from Controller to BankMachines):
+        self.all_banks_open       = all_banks_open       = Signal()
+        self.all_banks_close      = all_banks_close      = Signal()
+        self.all_banks_row        = all_banks_row        = Signal(settings.geom.rowbits)
+        self.all_banks_wtp        = all_banks_wtp        = Signal()
+        self.all_banks_rtp        = all_banks_rtp        = Signal()
+        self.all_banks_row_opened = all_banks_row_opened = Signal()
+        self.any_bank_row_opened  = any_bank_row_opened  = Signal()
+        self.all_banks_row_hit    = all_banks_row_hit    = Signal()
+        self.all_banks_pre_ready  = all_banks_pre_ready  = Signal(reset=1)
+        self.all_banks_act_ready  = all_banks_act_ready  = Signal(reset=1)
 
         # # #
 
         auto_precharge = Signal()
+        pim_no_data_ack = Signal()  # Asserted for compute-only commands (no DQ data transfer involved)to pop cmd_buffer
 
         # Command buffer ---------------------------------------------------------------------------
         cmd_buffer_layout    = [("we", 1), ("addr", len(req.addr))]
+        keep_fields = {"valid", "ready", "we", "addr"}
         if shared:
             cmd_buffer_layout += [("bank", log2_int(nbanks))]
+        if is_pim:
+            cmd_buffer_layout.append(("pim_cmd", pim_cmd_width))
+            keep_fields.add("pim_cmd")
+
         cmd_buffer_lookahead = stream.SyncFIFO(
             cmd_buffer_layout, settings.cmd_buffer_depth,
             buffered=settings.cmd_buffer_buffered)
         cmd_buffer = stream.Buffer(cmd_buffer_layout) # 1 depth buffer to detect row change
         self.submodules += cmd_buffer_lookahead, cmd_buffer
         self.comb += [
-            req.connect(cmd_buffer_lookahead.sink, keep={"valid", "ready", "we", "addr"}),
+            req.connect(cmd_buffer_lookahead.sink, keep=keep_fields),
             cmd_buffer_lookahead.source.connect(cmd_buffer.sink),
-            cmd_buffer.source.ready.eq(req.wdata_ready | req.rdata_valid),
+            cmd_buffer.source.ready.eq(req.wdata_ready | req.rdata_valid | pim_no_data_ack),
             req.lock.eq(cmd_buffer_lookahead.source.valid | cmd_buffer.source.valid),
         ]
 
@@ -193,14 +276,88 @@ class BankMachine(Module):
                 )
 
         slicer = _AddressSlicer(settings.geom.colbits, address_align)
+        self.comb += target_row.eq(slicer.row(cmd_buffer.source.addr))
+
+        # PIM command decoding & classification ----------------------------------------------------
+        # Unpacks `llm_mode` and `uop` from the 24-bit `pim_cmd` payload in `cmd_buffer` and
+        # classifies the command by:
+        #  1. Bank scope: Single-Bank (`is_sbk_cmd`), All-Bank (`is_abk_cmd`), No-Bank (`is_nobk_cmd`)
+        #  2. DQ bus direction: `is_ext_write`, `is_ext_read`, or internal compute
+        #  3. Sense-amplifier array protection: `is_bank_wr_op` (triggers tWTP) and `is_bank_rd_op` (triggers tRTP)
+        is_llm_mode   = Signal()
+        uop           = Signal(4)
+        is_sbk_cmd    = Signal()
+        is_abk_cmd    = Signal()
+        is_nobk_cmd   = Signal()
+        is_ext_write  = Signal()
+        is_ext_read   = Signal()
+        is_bank_wr_op = Signal()
+        is_bank_rd_op = Signal()
+
+        if is_pim:
+            self.comb += [
+                cmd.pim_cmd.eq(cmd_buffer.source.pim_cmd),
+                is_llm_mode.eq(cmd_buffer.source.pim_cmd[23]),
+                uop.eq(cmd_buffer.source.pim_cmd[19:23]),
+
+                is_sbk_cmd.eq(
+                    (uop == PIMOp.WR_SBK)    |
+                    (uop == PIMOp.RD_SBK)    |
+                    (uop == PIMOp.COPY_GBBK) |
+                    (uop == PIMOp.COPY_BKGB)
+                ),
+                is_abk_cmd.eq(
+                    (uop == PIMOp.WR_ABK)    |
+                    (uop == PIMOp.MAC_ABK)   |
+                    (uop == PIMOp.EW_MUL)
+                ),
+                is_nobk_cmd.eq(
+                    (uop == PIMOp.NOP)       |
+                    (uop == PIMOp.WR_BIAS)   |
+                    (uop == PIMOp.RD_MAC)    |
+                    (uop == PIMOp.WR_GB)     |
+                    (uop == PIMOp.AF)
+                ),
+
+                If(is_llm_mode,
+                    # Commands that transfer data over the DQ pads:
+                    is_ext_write.eq(
+                        (uop == PIMOp.WR_SBK)  |
+                        (uop == PIMOp.WR_ABK)  |
+                        (uop == PIMOp.WR_BIAS) |
+                        (uop == PIMOp.WR_GB)
+                    ),
+                    is_ext_read.eq(
+                        (uop == PIMOp.RD_SBK) |
+                        (uop == PIMOp.RD_MAC)
+                    ),
+                    # Single-bank commands that modify or read the bank's sense amplifiers:
+                    is_bank_wr_op.eq((uop == PIMOp.WR_SBK) | (uop == PIMOp.COPY_GBBK)),
+                    is_bank_rd_op.eq((uop == PIMOp.RD_SBK) | (uop == PIMOp.COPY_BKGB)),
+                ).Else(
+                    is_ext_write.eq(cmd_buffer.source.we),
+                    is_ext_read.eq(~cmd_buffer.source.we),
+                    is_bank_wr_op.eq(cmd_buffer.source.we),
+                    is_bank_rd_op.eq(~cmd_buffer.source.we),
+                )
+
+            ]
+        else:
+            self.comb += [
+                is_ext_write.eq(cmd_buffer.source.we),
+                is_ext_read.eq(~cmd_buffer.source.we),
+                is_bank_wr_op.eq(cmd_buffer.source.we),
+                is_bank_rd_op.eq(~cmd_buffer.source.we)
+            ]
 
         # Row tracking -----------------------------------------------------------------------------
-        row        = Signal(settings.geom.rowbits, reset_less=True) # Only compared when row_opened.
-        row_opened = Signal()
+        # Updates local `row_opened` and `row` registers on both 
+        # local single-bank ACT/PRE events (`row_open` / `row_close`) and 
+        # broadcast All-Bank ACTAB/PREA events (`all_banks_open` / `all_banks_close`).
         row_hit    = Signal()
         row_open   = Signal()
         row_close  = Signal()
-        same_row   = (row == slicer.row(cmd_buffer.source.addr))
+        same_row   = (row == target_row)
         if shared:
             # Bank of the open row: a hit also needs the same bank.
             row_bank = Signal(bank_bits, reset_less=True) # Only compared when row_opened.
@@ -208,15 +365,20 @@ class BankMachine(Module):
             self.sync += If(row_open, row_bank.eq(cmd_bank))
         self.comb += row_hit.eq(same_row)
         self.sync += \
-            If(row_close,
+            If(row_close | all_banks_close,
                 row_opened.eq(0)
+            ).Elif(all_banks_open,
+                row_opened.eq(1),
+                row.eq(all_banks_row)
             ).Elif(row_open,
                 row_opened.eq(1),
-                row.eq(slicer.row(cmd_buffer.source.addr))
+                row.eq(target_row)
             )
 
         # Address generation -----------------------------------------------------------------------
+        # `precharge_all` sets A10=1 during PRECHARGE for All-Bank commands so the PHY issues PREA.
         row_col_n_addr_sel = Signal()
+        precharge_all = Signal()
         ba = n
         if shared:
             # ACTIVATE: bank of the command. CAS (row hit: same bank) and PRECHARGE: bank of the
@@ -225,101 +387,183 @@ class BankMachine(Module):
         self.comb += [
             cmd.ba.eq(ba),
             If(row_col_n_addr_sel,
-                cmd.a.eq(slicer.row(cmd_buffer.source.addr))
+                cmd.a.eq(target_row)
             ).Else(
-                cmd.a.eq((auto_precharge << 10) | slicer.col(cmd_buffer.source.addr))
+                cmd.a.eq(((auto_precharge | precharge_all) << 10) | slicer.col(cmd_buffer.source.addr))
             )
         ]
 
         # tWTP (write-to-precharge) controller -----------------------------------------------------
+        # Enforces write recovery before precharging after any single-bank or all-bank operation
+        # that writes into the bank's sense amplifiers.
         write_latency = math.ceil(settings.phy.cwl / settings.phy.nphases)
         precharge_time = write_latency + settings.timing.tWR + settings.timing.tCCD # AL=0
         self.submodules.twtpcon = twtpcon = tXXDController(precharge_time)
-        self.comb += twtpcon.valid.eq(cmd.valid & cmd.ready & cmd.is_write)
+        self.comb += twtpcon.valid.eq(
+            (cmd.valid & cmd.ready & cmd.cas & is_bank_wr_op) | all_banks_wtp  # cas is 1 for all column/copy/compute commands
+        )
+
+        # tRTP (read/compute-to-precharge) controller ----------------------------------------------
+        # Also the delay of the internal precharge of an auto-precharged read (AL=0).
+        # Enforces read/MAC sense-amplifier hold time (tRTP) before precharging after RD_SBK, COPY_BKGB, MAC_ABK, or EW_MUL.
+        self.submodules.trtpcon = trtpcon = tXXDController(settings.timing.tRTP)
+        self.comb += trtpcon.valid.eq(
+            (cmd.valid & cmd.ready & cmd.cas & is_bank_rd_op) | all_banks_rtp  # cas is 1 for all column/copy/compute commands
+        )
 
         # tRC (activate-activate) controller -------------------------------------------------------
         self.submodules.trccon = trccon = tXXDController(settings.timing.tRC)
-        self.comb += trccon.valid.eq(cmd.valid & cmd.ready & row_open)
+        self.comb += trccon.valid.eq((cmd.valid & cmd.ready & row_open) | all_banks_open)
 
         # tRAS (activate-precharge) controller -----------------------------------------------------
         self.submodules.trascon = trascon = tXXDController(settings.timing.tRAS)
-        self.comb += trascon.valid.eq(cmd.valid & cmd.ready & row_open)
+        self.comb += trascon.valid.eq((cmd.valid & cmd.ready & row_open) | all_banks_open)
 
-        # tRTP (read-to-precharge) controller ------------------------------------------------------
-        # Also the delay of the internal precharge of an auto-precharged read (AL=0).
-        self.submodules.trtpcon = trtpcon = tXXDController(settings.timing.tRTP)
-        self.comb += trtpcon.valid.eq(cmd.valid & cmd.ready & cmd.is_read)
+        # Assert pre_ready and act_ready
+        self.comb += [
+            pre_ready.eq(twtpcon.ready & trtpcon.ready & trascon.ready),
+            act_ready.eq(trccon.ready)
+        ]
 
         # Auto Precharge generation ----------------------------------------------------------------
         # generate auto precharge when current and next cmds are to different rows
         if settings.with_auto_precharge:
-            other_row = (slicer.row(cmd_buffer_lookahead.source.addr) !=
-                         slicer.row(cmd_buffer.source.addr))
+            other_row = (slicer.row(cmd_buffer_lookahead.source.addr) != target_row)
             if shared:
                 # Shared BankMachine: also close the row when the next command is to another bank.
                 other_row = other_row | (cmd_buffer_lookahead.source.bank != cmd_bank)
             self.comb += \
-                If(cmd_buffer_lookahead.source.valid & cmd_buffer.source.valid,
+                If(~(is_llm_mode & is_nobk_cmd) & cmd_buffer_lookahead.source.valid & cmd_buffer.source.valid,
                     If(other_row,
                         auto_precharge.eq(row_close == 0)
                     )
                 )
 
+        # Scope-aware readiness muxing -------------------------------------------------------------
+        # Selects whether the FSM checks local single-bank state (for Single-Bank commands), aggregated 16-bank state
+        # (for All-Bank commands), or bypasses row checks completely (for No-Bank commands).
+        can_issue_col  = Signal()
+        need_precharge = Signal()
+        eff_pre_ready  = Signal()
+        eff_act_ready  = Signal()
+
+        self.comb += [
+            If(is_llm_mode & is_nobk_cmd,
+                can_issue_col.eq(1),
+                need_precharge.eq(0),
+            ).Elif(is_llm_mode & is_abk_cmd,
+                can_issue_col.eq(all_banks_row_opened & all_banks_row_hit),
+                need_precharge.eq(any_bank_row_opened),
+            ).Else(  # regular mode or single-bank commands
+                can_issue_col.eq(row_opened & row_hit),
+                need_precharge.eq(row_opened),
+            ),
+            If(is_llm_mode & is_abk_cmd,
+                eff_pre_ready.eq(all_banks_pre_ready),
+                eff_act_ready.eq(all_banks_act_ready),
+            ).Else(
+                eff_pre_ready.eq(pre_ready),
+                eff_act_ready.eq(act_ready),
+            )
+        ]
+
         # Control and command generation FSM -------------------------------------------------------
         # Note: tRRD, tFAW, tCCD, tWTR timings are enforced by the multiplexer
+        pim_regular_abk = [
+            If(is_llm_mode & is_abk_cmd,
+                cmd.is_all_banks.eq(1),
+                If((uop == PIMOp.WR_ABK) | (uop == PIMOp.EW_MUL),
+                    bcast_wtp.eq(cmd.ready)
+                ),
+                If((uop == PIMOp.MAC_ABK) | (uop == PIMOp.EW_MUL),
+                    bcast_rtp.eq(cmd.ready)
+                ),
+            )
+        ] if is_pim else []
+
+        pim_regular_compute = [
+            pim_no_data_ack.eq(cmd.ready),
+            cmd.is_pim_compute_cmd.eq(1),
+        ] if is_pim else []
+
+        pim_precharge_abk = [
+            If(is_llm_mode & is_abk_cmd,
+                precharge_all.eq(1),
+                cmd.is_all_banks.eq(1),
+                bcast_close.eq(cmd.ready),
+            )
+        ] if is_pim else []
+
+        pim_autoprecharge_abk = [
+            If(is_llm_mode & is_abk_cmd,
+                bcast_close.eq(1)
+            )
+        ] if is_pim else []
+
+        pim_activate_abk = [
+            If(is_llm_mode & is_abk_cmd,
+                cmd.is_all_banks.eq(1),
+                bcast_open.eq(cmd.ready),
+            )
+        ] if is_pim else []
+
         self.submodules.fsm = fsm = FSM()
         fsm.act("REGULAR",
             If(refresh_req,
                 NextState("REFRESH")
             ).Elif(cmd_buffer.source.valid,
-                If(row_opened,
-                    If(row_hit,
-                        cmd.valid.eq(1),
-                        If(cmd_buffer.source.we,
-                            req.wdata_ready.eq(cmd.ready),
-                            cmd.is_write.eq(1),
-                            cmd.we.eq(1),
-                        ).Else(
-                            req.rdata_valid.eq(cmd.ready),
-                            cmd.is_read.eq(1)
-                        ),
-                        cmd.cas.eq(1),
-                        If(cmd.ready & auto_precharge,
-                           NextState("AUTOPRECHARGE")
-                        )
-                    ).Else(  # row_opened & ~row_hit
-                        NextState("PRECHARGE")
+                If(can_issue_col,
+                    cmd.valid.eq(1),
+                    cmd.cas.eq(1),
+                    *pim_regular_abk,
+                    If(is_ext_write,
+                        req.wdata_ready.eq(cmd.ready),
+                        cmd.is_write.eq(1),
+                        cmd.we.eq(1),
+                    ).Elif(is_ext_read,
+                        req.rdata_valid.eq(cmd.ready),
+                        cmd.is_read.eq(1),
+                    ).Else(  # Neither read nor write (internal compute-only command)
+                        *pim_regular_compute,
+                    ),
+                    If(cmd.ready & auto_precharge,
+                        NextState("AUTOPRECHARGE")
                     )
-                ).Else(  # ~row_opened
+                ).Elif(need_precharge,
+                    NextState("PRECHARGE")
+                ).Else(  # need to activate
                     NextState("ACTIVATE")
                 )
             )
         )
         fsm.act("PRECHARGE",
-            # Note: we are presenting the column address, A10 is always low
-            If(twtpcon.ready & trtpcon.ready & trascon.ready,
+            # Note: A10 is low for single-bank PRE, or high (`precharge_all`) for All-Bank PREA
+            If(eff_pre_ready,
                 cmd.valid.eq(1),
                 If(cmd.ready,
                     NextState("TRP")
                 ),
                 cmd.ras.eq(1),
                 cmd.we.eq(1),
-                cmd.is_cmd.eq(1)
+                cmd.is_cmd.eq(1),
+                *pim_precharge_abk,
             ),
             row_close.eq(1)
         )
         fsm.act("AUTOPRECHARGE",
-            If(twtpcon.ready & trtpcon.ready & trascon.ready,
+            If(eff_pre_ready,
                 NextState("TRP")
             ),
-            row_close.eq(1)
+            row_close.eq(1),
+            *pim_autoprecharge_abk,
         )
         fsm.act("ACTIVATE",
-            If(trccon.ready,
+            If(eff_act_ready,
                 row_col_n_addr_sel.eq(1),
                 row_open.eq(1),
                 cmd.valid.eq(1),
                 cmd.is_cmd.eq(1),
+                *pim_activate_abk,
                 If(cmd.ready,
                     NextState("TRCD")
                 ),
@@ -327,9 +571,7 @@ class BankMachine(Module):
             )
         )
         fsm.act("REFRESH",
-            # The refresher precharges all banks: respect tRAS (and tWTP) from this bank's last
-            # ACTIVATE/write, as PRECHARGE/AUTOPRECHARGE do.
-            If(twtpcon.ready & trtpcon.ready & trascon.ready,
+            If(eff_pre_ready,
                 refresh_gnt.eq(1),
             ),
             row_close.eq(1),
@@ -339,4 +581,43 @@ class BankMachine(Module):
             )
         )
         fsm.delayed_enter("TRP", "ACTIVATE", settings.timing.tRP - 1)
-        fsm.delayed_enter("TRCD", "REGULAR", settings.timing.tRCD - 1)
+
+        # Dynamic tRCD controller ------------------------------------------------------------------
+        # Selects the appropriate ACT/ACTAB-to-command delay based on `llm_mode` and `uop`.
+        if is_pim:
+            trcd_candidates = [
+                settings.timing.tRCD,
+                settings.timing.tRCDRD,
+                settings.timing.tRCDWR,
+                settings.timing.tRCDRDMAC,
+                settings.timing.tRCDEWMUL,
+                settings.timing.tRCDRDAF,
+                settings.timing.tRCDRDCP,
+                settings.timing.tRCDWRCP,
+            ]
+            max_trcd   = max(t for t in trcd_candidates if t is not None)
+            trcd_delay = Signal(max=max_trcd + 1)
+            self.comb += [
+                trcd_delay.eq(settings.timing.tRCD - 1),
+                If(is_llm_mode,
+                    Case(uop, {
+                        PIMOp.WR_SBK:    trcd_delay.eq(settings.timing.tRCDWR - 1),
+                        PIMOp.WR_ABK:    trcd_delay.eq(settings.timing.tRCDWR - 1),
+                        PIMOp.RD_SBK:    trcd_delay.eq(settings.timing.tRCDRD - 1),
+                        PIMOp.COPY_BKGB: trcd_delay.eq(settings.timing.tRCDRDCP - 1),
+                        PIMOp.COPY_GBBK: trcd_delay.eq(settings.timing.tRCDWRCP - 1),
+                        PIMOp.MAC_ABK:   trcd_delay.eq(settings.timing.tRCDRDMAC - 1),
+                        PIMOp.EW_MUL:    trcd_delay.eq(settings.timing.tRCDEWMUL - 1),
+                        PIMOp.AF:        trcd_delay.eq(settings.timing.tRCDRDAF - 1),  # AF reads from AF interpolation area in banks.
+                    })
+                )
+            ]
+            self.submodules.trcdcon = trcdcon = tXXDController(trcd_delay, max_txxd=max_trcd)
+            self.comb += trcdcon.valid.eq(cmd.valid & cmd.ready & row_open)
+            fsm.act("TRCD",
+                If(trcdcon.ready,
+                    NextState("REGULAR")
+                )
+            )
+        else:  # Regular activate-to-command delay (no dynamic tRCD)
+            fsm.delayed_enter("TRCD", "REGULAR", settings.timing.tRCD - 1)

@@ -48,7 +48,7 @@ class _CommandChooser(Module):
     cmd : Endpoint(cmd_request_rw_layout)
         Currently selected request stream (when ~cmd.valid, cas/ras/we are 0)
     """
-    def __init__(self, requests):
+    def __init__(self, requests, is_pim=False, pim_cmd_width=24):
         self.want_reads     = Signal()
         self.want_writes    = Signal()
         self.want_cmds      = Signal()
@@ -58,7 +58,7 @@ class _CommandChooser(Module):
         ba = len(requests[0].ba)
 
         # cas/ras/we are 0 when valid is inactive
-        self.cmd = cmd = stream.Endpoint(cmd_request_rw_layout(a, ba))
+        self.cmd = cmd = stream.Endpoint(cmd_request_rw_layout(a, ba, is_pim=is_pim, pim_cmd_width=pim_cmd_width))
 
         # # #
 
@@ -70,7 +70,13 @@ class _CommandChooser(Module):
             command    = request.is_cmd   & self.want_cmds & (~is_act_cmd | self.want_activates)
             read       = request.is_read  & self.want_reads
             write      = request.is_write & self.want_writes
-            self.comb += valids[i].eq(request.valid & (command | read | write))
+            if is_pim:
+                # Internal PIM compute/copy commands do not use the DQ bus, 
+                # and can be scheduled in either READ or WRITE multiplexer state without DQ turnaround.
+                pim_compute = request.is_pim_compute_cmd & (self.want_reads | self.want_writes)
+                self.comb += valids[i].eq(request.valid & (command | read | write | pim_compute))
+            else:
+                self.comb += valids[i].eq(request.valid & (command | read | write))
 
 
         self.arbiter = arbiter = RoundRobin(n, SP_CE)
@@ -81,7 +87,11 @@ class _CommandChooser(Module):
             cmd.valid.eq(choices[arbiter.grant])
         ]
 
-        for name in ["a", "ba", "is_read", "is_write", "is_cmd"]:
+        routed_fields = ["a", "ba", "is_read", "is_write", "is_cmd"]
+        if is_pim:
+            routed_fields += ["pim_cmd", "is_all_banks", "is_pim_compute_cmd"]
+
+        for name in routed_fields:
             choices = Array(getattr(req, name) for req in requests)
             self.comb += getattr(cmd, name).eq(choices[arbiter.grant])
 
@@ -115,6 +125,9 @@ class _CommandChooser(Module):
     def read(self):
         return self.cmd.is_read
 
+    def pim_compute(self):
+        return getattr(self.cmd, "is_pim_compute_cmd", 0)  # is_pim_compute_cmd is only present when is_pim=True
+
 # _Steerer -----------------------------------------------------------------------------------------
 
 (STEER_NOP, STEER_CMD, STEER_REQ, STEER_REFRESH) = range(4)
@@ -146,7 +159,7 @@ class _Steerer(Module):
         DFI phase. The signals should take one of the values from STEER_* to
         select given source.
     """
-    def __init__(self, commands, dfi, odt_hold=None):
+    def __init__(self, commands, dfi, odt_hold=None, is_pim=False):
         ncmd = len(commands)
         nph  = len(dfi.phases)
         self.sel = [Signal(max=ncmd) for i in range(nph)]
@@ -154,7 +167,7 @@ class _Steerer(Module):
         # # #
 
         def valid_and(cmd, attr):
-            if not hasattr(cmd, "valid"):
+            if not hasattr(cmd, "valid") or not hasattr(cmd, attr):
                 return 0
             else:
                 return cmd.valid & cmd.ready & getattr(cmd, attr)
@@ -195,6 +208,11 @@ class _Steerer(Module):
                 phase.ras_n.eq(~Array(valid_and(cmd, "ras") for cmd in commands)[sel]),
                 phase.we_n.eq(~Array(valid_and(cmd, "we") for cmd in commands)[sel])
             ]
+            if is_pim:
+                self.sync += [
+                    phase.pim_cmd.eq(Array(getattr(cmd, "pim_cmd", 0) for cmd in commands)[sel]),
+                    phase.is_all_banks.eq(Array(valid_and(cmd, "is_all_banks") for cmd in commands)[sel]),
+                ]
 
             rddata_ens = Array(valid_and(cmd, "is_read") for cmd in commands)
             wrdata_ens = Array(valid_and(cmd, "is_write") for cmd in commands)
@@ -282,6 +300,9 @@ class Multiplexer(Module, AutoCSR):
         ras_allowed = Signal(reset=1)
         cas_allowed = Signal(reset=1)
 
+        is_pim = settings.geom.is_pim
+        pim_cmd_width = settings.geom.pim_cmd_width
+
         # Read/Write Cmd/Dat phases ----------------------------------------------------------------
         nphases = settings.phy.nphases
         rdphase = settings.phy.rdphase
@@ -299,8 +320,8 @@ class Multiplexer(Module, AutoCSR):
 
         # Command choosing -------------------------------------------------------------------------
         requests = [bm.cmd for bm in bank_machines]
-        self.submodules.choose_cmd = choose_cmd = _CommandChooser(requests)
-        self.submodules.choose_req = choose_req = _CommandChooser(requests)
+        self.submodules.choose_cmd = choose_cmd = _CommandChooser(requests, is_pim=is_pim, pim_cmd_width=pim_cmd_width)
+        self.submodules.choose_req = choose_req = _CommandChooser(requests, is_pim=is_pim, pim_cmd_width=pim_cmd_width)
         # RPC DRAM takes one Request Packet at a time (commands and data share DB): a single
         # command stream is used, as with 1 phase, and the commands are spaced (see tPPD below).
         rpc        = (settings.phy.memtype == "RPC")
@@ -319,7 +340,7 @@ class Multiplexer(Module, AutoCSR):
             self.comb += choose_req.want_activates.eq(ras_allowed)
 
         # Command steering -------------------------------------------------------------------------
-        nop = Record(cmd_request_layout(settings.geom.addressbits, len(requests[0].ba)))
+        nop = Record(cmd_request_layout(settings.geom.addressbits, len(requests[0].ba), is_pim=is_pim, pim_cmd_width=pim_cmd_width))
         # nop must be 1st
         commands = [nop, choose_cmd.cmd, choose_req.cmd, refresher.cmd]
         odt_hold = None
@@ -327,8 +348,23 @@ class Multiplexer(Module, AutoCSR):
             if (settings.phy.memtype != "DDR3") or (settings.phy.nranks != 1):
                 raise NotImplementedError("Dynamic ODT only supports DDR3 with nranks=1.")
             odt_hold = 6 # ODTH8: ODT high time with WRITE commands (BL8), in DRAM clocks.
-        steerer = _Steerer(commands, dfi, odt_hold=odt_hold)
+        steerer = _Steerer(commands, dfi, odt_hold=odt_hold, is_pim=is_pim)
         self.submodules += steerer
+
+        # PIM Mode Change Cooldown (tMODCH) --------------------------------------------------------
+        # Enforces tMODCH delay whenever `llm_mode` (pim_cmd[23]) transitions between 0 and 1.
+        mode_allowed = Signal(reset=1)
+        if is_pim and (settings.timing.tMODCH is not None):
+            current_llm_mode = Signal()
+            req_llm_mode     = choose_req.cmd.pim_cmd[23]
+            mode_change      = Signal()
+            self.submodules.tmodcon = tmodcon = tXXDController(settings.timing.tMODCH)
+            self.comb += [
+                mode_change.eq(choose_req.cmd.valid & (req_llm_mode != current_llm_mode)),
+                tmodcon.valid.eq(mode_change),
+                mode_allowed.eq(tmodcon.ready & ~mode_change),
+            ]
+            self.sync += If(mode_change, current_llm_mode.eq(req_llm_mode))
 
         # tRRD timing (Row to Row delay) -----------------------------------------------------------
         self.submodules.trrdcon = trrdcon = tXXDController(settings.timing.tRRD)
@@ -342,8 +378,20 @@ class Multiplexer(Module, AutoCSR):
         self.comb += ras_allowed.eq(trrdcon.ready & tfawcon.ready)
 
         # tCCD timing (Column to Column delay) -----------------------------------------------------
-        self.submodules.tccdcon = tccdcon = tXXDController(settings.timing.tCCD)
-        self.comb += tccdcon.valid.eq(choose_req.accept() & (choose_req.write() | choose_req.read()))
+        # Uses tCCDL for internal PIM compute/copy commands and tCCD for external DQ transfers.
+        if is_pim and (settings.timing.tCCDL is not None):
+            max_tccd   = max(t for t in [settings.timing.tCCD, settings.timing.tCCDL] if t is not None)
+            tccd_delay = Signal(max=max_tccd + 1)
+            self.comb += If(choose_req.pim_compute(),
+                tccd_delay.eq(settings.timing.tCCDL)
+            ).Else(
+                tccd_delay.eq(settings.timing.tCCD)
+            )
+            self.submodules.tccdcon = tccdcon = tXXDController(tccd_delay, max_txxd=max_tccd)
+        else:  
+            self.submodules.tccdcon = tccdcon = tXXDController(settings.timing.tCCD)
+
+        self.comb += tccdcon.valid.eq(choose_req.accept() & (choose_req.write() | choose_req.read() | choose_req.pim_compute()))
 
         # tPPD timing (Request Packet to Request Packet delay, RPC) -------------------------------
         # A Request Packet is followed by a Serial Packet of 8 tCK: the next Request Packet has to
@@ -354,11 +402,56 @@ class Multiplexer(Module, AutoCSR):
             self.submodules.tppdcon = tppdcon = tXXDController(tppd)
             self.comb += tppdcon.valid.eq(choose_req.accept())
 
+        # PIM Compute & Write-to-Compute Hazard Controllers ----------------------------------------
+        # Enforces internal PIM pipeline drain latencies ONLY when a dependent command arrives,
+        # allowing independent or back-to-back bursts (e.g. MAC_ABK -> MAC_ABK, EW_MUL -> EW_MUL,
+        # WR_GB -> WR_GB) to continue streaming at full tCCDL / tCCD throughput:
+        #   1. twrdonecon: Ensures external DQ write bursts (WR_GB, WR_BIAS, WR_SBK, WR_ABK) finish
+        #      serializing across the PHY (write_latency + 4 burst cycles + extra cycles) before an
+        #      internal compute/copy command reads GBUF, acc_regs, or pim_banks.
+        #   2. tmaccon (tMACLAT): Blocks RD_MAC, AF, and WR_BIAS until in-flight MAC_ABK finishes
+        #      writing acc_regs (does NOT block back-to-back MAC_ABK, respecting tCCDL).
+        #   3. tafcon (tAFLAT): Blocks RD_MAC, MAC_ABK, AF, and WR_BIAS until AF writes acc_regs.
+        #   4. tewmulcon (tEWMULLAT): Blocks bank reads/MAC (RD_SBK, COPY_BKGB, MAC_ABK) until
+        #      in-flight EW_MUL finishes writing destination banks (does NOT block EW_MUL bursts).
+        pim_hazard_allowed = Signal(reset=1)
+        if is_pim and (settings.timing.tMACLAT is not None) and (settings.timing.tAFLAT is not None) and (settings.timing.tEWMULLAT is not None):
+            req_is_cas  = choose_req.cmd.cas
+            req_is_llm  = choose_req.cmd.pim_cmd[23]
+            req_uop     = choose_req.cmd.pim_cmd[19:23]
+            accept_pim  = choose_req.accept() & req_is_cas & req_is_llm
+
+            burst_ck_cycles = burst_lengths[settings.phy.memtype] // (2 * getattr(settings.phy, "wck_ck_ratio", 2))
+            wr_commit_delay = settings.phy.write_latency + burst_ck_cycles + 4  # 4 extra cycles for safety margin (really is SRAM delays in emulated banks for now)
+            self.submodules.twrdonecon = twrdonecon = tXXDController(wr_commit_delay)
+            self.submodules.tmaccon    = tmaccon    = tXXDController(settings.timing.tMACLAT)
+            self.submodules.tafcon     = tafcon     = tXXDController(settings.timing.tAFLAT)
+            self.submodules.tewmulcon  = tewmulcon  = tXXDController(settings.timing.tEWMULLAT)
+
+            self.comb += [
+                twrdonecon.valid.eq(choose_req.accept() & choose_req.write()),
+                tmaccon.valid.eq(accept_pim & (req_uop == PIMOp.MAC_ABK)),
+                tafcon.valid.eq(accept_pim & (req_uop == PIMOp.AF)),
+                tewmulcon.valid.eq(accept_pim & (req_uop == PIMOp.EW_MUL)),
+            ]
+
+            wait_wr_done  = choose_req.pim_compute() & ~twrdonecon.ready
+            wait_mac_done = req_is_cas & req_is_llm & ~tmaccon.ready & (
+                (req_uop == PIMOp.RD_MAC) | (req_uop == PIMOp.AF) | (req_uop == PIMOp.WR_BIAS)
+            )
+            wait_af_done  = req_is_cas & req_is_llm & ~tafcon.ready & (
+                (req_uop == PIMOp.RD_MAC) | (req_uop == PIMOp.MAC_ABK) | (req_uop == PIMOp.AF) | (req_uop == PIMOp.WR_BIAS)
+            )
+            wait_ewmul_done = req_is_cas & req_is_llm & ~tewmulcon.ready & (
+                (req_uop == PIMOp.RD_SBK) | (req_uop == PIMOp.COPY_BKGB) | (req_uop == PIMOp.MAC_ABK)
+            )
+            self.comb += pim_hazard_allowed.eq(~wait_wr_done & ~wait_mac_done & ~wait_af_done & ~wait_ewmul_done)
+        
         # CAS control ------------------------------------------------------------------------------
         if rpc:
-            self.comb += cas_allowed.eq(tccdcon.ready & tppdcon.ready)
+            self.comb += cas_allowed.eq(tccdcon.ready & tppdcon.ready & mode_allowed & pim_hazard_allowed)
         else:
-            self.comb += cas_allowed.eq(tccdcon.ready)
+            self.comb += cas_allowed.eq(tccdcon.ready & mode_allowed & pim_hazard_allowed)
 
         # tWTR timing (Write to Read delay) --------------------------------------------------------
         write_latency = math.ceil(settings.phy.cwl / settings.phy.nphases)

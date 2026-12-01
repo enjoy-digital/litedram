@@ -47,6 +47,21 @@ class _SpeedgradeTimings(Settings):
     def __init__(self, tRP, tRCD, tWR, tRFC, tFAW, tRAS, tCCD=None, tRRD=None, cl=None, cwl=None):
         self.set_attributes(locals())
 
+
+_pim_timings = [
+    "tRCDRD", "tRCDWR", "tRCDRDMAC", "tRCDEWMUL", "tRCDRDAF",
+    "tRCDRDCP", "tRCDWRCP", "tCCDS", "tCCDL",
+    "tCLREG", "tCLGB", "tCWLREG", "tCWLGB", "tWPRE", "tMODCH",
+    "tMACLAT", "tAFLAT", "tEWMULLAT"
+]
+
+class _PIMTimings(Settings):
+    def __init__(self, tRCDRD, tRCDWR, tRCDRDMAC, tRCDEWMUL, tRCDRDAF,
+                 tRCDRDCP, tRCDWRCP, tCCDS, tCCDL,
+                 tCLREG, tCLGB, tCWLREG, tCWLGB, tWPRE, tMODCH,
+                 tMACLAT, tAFLAT, tEWMULLAT):
+        self.set_attributes(locals())
+
 # SPD ----------------------------------------------------------------------------------------------
 
 def _read_field(byte, nbits, shift):
@@ -323,6 +338,8 @@ class SDRAMModule:
     various speedgrades.
     """
     registered = False
+    is_pim     = False
+    pim_cmd_width = 24
     def __init__(self, clk_freq, rate, speedgrade=None, fine_refresh_mode=None):
         self.clk_freq      = clk_freq
         self.rate          = rate
@@ -331,7 +348,8 @@ class SDRAMModule:
             bankbits = log2_int(self.nbanks),
             rowbits  = log2_int(self.nrows),
             colbits  = log2_int(self.ncols),
-        )
+            is_pim   = self.is_pim,
+            pim_cmd_width = self.pim_cmd_width)
         assert not (self.memtype != "DDR4" and fine_refresh_mode != None)
         assert fine_refresh_mode in [None, "1x", "2x", "4x"]
         if (fine_refresh_mode is None) and (self.memtype == "DDR4"):
@@ -354,11 +372,30 @@ class SDRAMModule:
             nWR   = self.ck_ns_to_dram_cycles(self.get("tWR")),
             nCCD  = None if self.get("tCCD") is None else self.ck_ns_to_dram_cycles(self.get("tCCD")),
             tRTP  = None if self.get("tRTP") is None else self.ck_ns_to_cycles(self.get("tRTP")),
+            
+            tRCDRD    = None if self.get("tRCDRD") is None else self.ck_ns_to_cycles(self.get("tRCDRD")),
+            tRCDWR    = None if self.get("tRCDWR") is None else self.ck_ns_to_cycles(self.get("tRCDWR")), 
+            tRCDRDMAC = None if self.get("tRCDRDMAC") is None else self.ck_ns_to_cycles(self.get("tRCDRDMAC")),
+            tRCDEWMUL = None if self.get("tRCDEWMUL") is None else self.ck_ns_to_cycles(self.get("tRCDEWMUL")),
+            tRCDRDAF  = None if self.get("tRCDRDAF") is None else self.ck_ns_to_cycles(self.get("tRCDRDAF")),
+            tRCDRDCP  = None if self.get("tRCDRDCP") is None else self.ck_ns_to_cycles(self.get("tRCDRDCP")),
+            tRCDWRCP  = None if self.get("tRCDWRCP") is None else self.ck_ns_to_cycles(self.get("tRCDWRCP")),
+            tCCDS     = None if self.get("tCCDS") is None else self.ck_ns_to_cycles(self.get("tCCDS")),
+            tCCDL     = None if self.get("tCCDL") is None else self.ck_ns_to_cycles(self.get("tCCDL")),
+            tCLREG    = None if self.get("tCLREG") is None else self.ck_ns_to_cycles(self.get("tCLREG")),
+            tCLGB     = None if self.get("tCLGB") is None else self.ck_ns_to_cycles(self.get("tCLGB")),
+            tCWLREG   = None if self.get("tCWLREG") is None else self.ck_ns_to_cycles(self.get("tCWLREG")),
+            tCWLGB    = None if self.get("tCWLGB") is None else self.ck_ns_to_cycles(self.get("tCWLGB")),
+            tWPRE     = None if self.get("tWPRE") is None else self.ck_ns_to_cycles(self.get("tWPRE")),
+            tMODCH    = None if self.get("tMODCH") is None else self.ck_ns_to_cycles(self.get("tMODCH")),
+            tMACLAT   = None if self.get("tMACLAT") is None else self.ck_ns_to_cycles(self.get("tMACLAT")),
+            tAFLAT    = None if self.get("tAFLAT") is None else self.ck_ns_to_cycles(self.get("tAFLAT")),
+            tEWMULLAT = None if self.get("tEWMULLAT") is None else self.ck_ns_to_cycles(self.get("tEWMULLAT"))
         )
         self.timing_settings.fine_refresh_mode = fine_refresh_mode
 
     def get(self, name, key=None):
-        assert name in _speedgrade_timings + _technology_timings, "Unknown name: {}".format(name)
+        assert name in _speedgrade_timings + _technology_timings + _pim_timings, "Unknown name: {}".format(name)
         timing = self.get_timing(name)
         if timing is None:
             return None
@@ -380,6 +417,8 @@ class SDRAMModule:
             timing = self.get_speedgrade_timing(name)
             if timing is not None:
                 return timing
+        if name in _pim_timings:
+            return self.get_pim_timing(name)
         return self.get_technology_timing(name)
 
     def get_cl_cwl(self):
@@ -397,6 +436,15 @@ class SDRAMModule:
             return getattr(self, name)
         except:
             pass
+
+    def get_pim_timing(self, name):
+        if hasattr(self, "pim_timings"):
+            return getattr(self.pim_timings, name)
+        else:
+            try:
+                return getattr(self, name)
+            except:
+                pass
 
     def get_technology_timing(self, name):
         timing = None
@@ -1393,3 +1441,45 @@ class MT53E256M16D1(SDRAMModule):
         "1866": _SpeedgradeTimings(tRP=(3, 21), tRCD=(4, 18), tWR=(4, 18), tRFC=(None, 180), tFAW=(32, 40), tRAS=(3, 42)),  # TODO: tRAS_max
     }
     speedgrade_timings["default"] = speedgrade_timings["1866"]
+
+# LPDDR5 -------------------------------------------------------------------------------------------
+class PIMLPDDR5(SDRAMModule):
+    # 16B mode, 8Gb (32Mb x 16DQ x 16 banks)
+    # x16, DVFSC disabled, Write Link ECC diabled
+    # TODO: missing timings: tCCD, tZQCS
+    memtype = "LPDDR5"
+    is_pim = True
+    pim_cmd_width = 24
+
+    nbanks      = 16
+    nrows       = 32768
+    ncols       = 1024  # specs split this into C[5:0] "column address" and B[3:0] "burst address"
+
+    # TODO: find a way to select if we need masked writes
+    tccd = {"write": (8, None), "masked-write": (32, None)}
+
+    technology_timings = _TechnologyTimings(tREFI=32e6/8192, tWTR=(4, 12), tCCD=tccd["masked-write"], tRRD=(2, 5), tZQCS=(128, 80), tRTP=(12, None))
+    speedgrade_timings = {
+        "default": _SpeedgradeTimings(tRP=(2, 21), tRCD=(2, 18), tWR=(3, 34), tRFC=210, tFAW=20, tRAS=(3, 42)),  # TODO: tRAS_max
+    }
+    pim_timings = _PIMTimings(
+        tRCDRD    = (36, None),
+        tRCDWR    = (28, None),
+        tRCDRDMAC = (56, None),
+        tRCDEWMUL = (25, None),
+        tRCDRDAF  = (86, None),
+        tRCDRDCP  = (66, None),
+        tRCDWRCP  = (48, None),
+        tCCDS     = (2,  None),
+        tCCDL     = (2,  None),
+        tCLREG    = (0,  None),
+        tCLGB     = (1,  None),
+        tCWLREG   = (1,  None),
+        tCWLGB    = (1,  None),
+        tWPRE     = (1,  None),
+        tMODCH    = (32, None),
+        # Compute pipeline drain latencies
+        tMACLAT   = (16, None),
+        tAFLAT    = (16, None),
+        tEWMULLAT = (16, None),
+    )

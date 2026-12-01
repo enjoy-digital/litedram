@@ -15,6 +15,9 @@ from litedram.core.refresher import Refresher
 from litedram.core.bankmachine import BankMachine
 from litedram.core.multiplexer import Multiplexer
 
+from functools import reduce
+from operator import and_, or_
+
 # Settings -----------------------------------------------------------------------------------------
 
 class ControllerSettings(Settings):
@@ -104,11 +107,14 @@ class LiteDRAMController(Module):
 
         # DFI Interface (Memory) -------------------------------------------------------------------
         self.dfi = dfi.Interface(
-            addressbits = geom_settings.addressbits,
-            bankbits    = geom_settings.bankbits,
-            nranks      = phy_settings.nranks,
-            databits    = phy_settings.dfi_databits,
-            nphases     = phy_settings.nphases)
+            addressbits   = geom_settings.addressbits,
+            bankbits      = geom_settings.bankbits,
+            nranks        = phy_settings.nranks,
+            databits      = phy_settings.dfi_databits,
+            nphases       = phy_settings.nphases,
+            is_pim        = geom_settings.is_pim,
+            pim_cmd_width = geom_settings.pim_cmd_width
+        )
 
         # # #
 
@@ -138,6 +144,28 @@ class LiteDRAMController(Module):
             self.submodules += bank_machine
             for i, req in enumerate(bank_machine.reqs):
                 self.comb += getattr(interface, "bank"+str(n+i)).connect(req)
+
+        # Inter-Bank PIM Coordination --------------------------------------------------------------
+        # Aggregates open-row and timing readiness across all 16 BankMachines into BankMachine 0
+        # (which queues All-Bank commands), and broadcasts All-Bank state transitions (ACTAB, PREA,
+        # tWTP, tRTP) from BankMachine 0 back to all 16 BankMachines.
+        if geom_settings.is_pim:
+            bm0 = bank_machines[0]
+            self.comb += [
+                bm0.all_banks_row_opened.eq(reduce(and_, [bm.row_opened for bm in bank_machines])),
+                bm0.any_bank_row_opened.eq(reduce(or_,   [bm.row_opened for bm in bank_machines])),
+                bm0.all_banks_row_hit.eq(reduce(and_,    [bm.row == bm0.target_row for bm in bank_machines])),
+                bm0.all_banks_pre_ready.eq(reduce(and_,  [bm.pre_ready for bm in bank_machines])),
+                bm0.all_banks_act_ready.eq(reduce(and_,  [bm.act_ready for bm in bank_machines])),
+            ]
+            for bm in bank_machines:
+                self.comb += [
+                    bm.all_banks_open.eq(bm0.bcast_open),
+                    bm.all_banks_close.eq(bm0.bcast_close),
+                    bm.all_banks_row.eq(bm0.target_row),
+                    bm.all_banks_wtp.eq(bm0.bcast_wtp),
+                    bm.all_banks_rtp.eq(bm0.bcast_rtp),
+                ]
 
         # Multiplexer ------------------------------------------------------------------------------
         self.submodules.multiplexer = Multiplexer(

@@ -69,12 +69,12 @@ class PhaseInjector(Module, AutoCSR):
 # DFIInjector --------------------------------------------------------------------------------------
 
 class DFIInjector(Module, AutoCSR):
-    def __init__(self, addressbits, bankbits, nranks, databits, nphases=1, is_clam_shell=False):
-        self.slave   = dfi.Interface(addressbits, bankbits, nranks, databits, nphases)
-        self.master  = dfi.Interface(addressbits, bankbits, nranks*2 if is_clam_shell else nranks, databits, nphases)
-        csr_dfi      = dfi.Interface(addressbits, bankbits, nranks*2 if is_clam_shell else nranks, databits, nphases)
+    def __init__(self, addressbits, bankbits, nranks, databits, nphases=1, is_clam_shell=False, is_pim=False, pim_cmd_width=24):
+        self.slave   = dfi.Interface(addressbits, bankbits, nranks, databits, nphases, is_pim=is_pim, pim_cmd_width=pim_cmd_width)
+        self.master  = dfi.Interface(addressbits, bankbits, nranks*2 if is_clam_shell else nranks, databits, nphases, is_pim=is_pim, pim_cmd_width=pim_cmd_width)
+        csr_dfi      = dfi.Interface(addressbits, bankbits, nranks*2 if is_clam_shell else nranks, databits, nphases, is_pim=is_pim, pim_cmd_width=pim_cmd_width)
 
-        self.ext_dfi     = dfi.Interface(addressbits, bankbits, nranks, databits, nphases)
+        self.ext_dfi     = dfi.Interface(addressbits, bankbits, nranks, databits, nphases, is_pim=is_pim, pim_cmd_width=pim_cmd_width)
         self.ext_dfi_sel = Signal()
 
         self._control = CSRStorage(fields=[

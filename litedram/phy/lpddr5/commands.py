@@ -8,6 +8,8 @@ import enum
 
 from migen import *
 
+from litedram.common import PIMOp
+
 @enum.unique
 class BankOrganization(enum.IntEnum):
     """Internal organization (architecture) of banks as set in MR[3]"""
@@ -78,6 +80,40 @@ class DFIPhaseAdapter(Module):
     of values for 2 consecutive clock edges. For DFI commands that require only 1 LPDDR5
     command, a DESELECT is inserted in on the first 2 CK edges to simplify timing calculations.
 
+    # Two-Level DFI-to-LPDDR5 Command Decoding (Standard Mode vs. PIM LLM_MODE) ----------------
+    # Inside the controller (BankMachine and Multiplexer), commands are grouped by their
+    # DFI `{cas, ras, we}` encoding (`dfi_cmd`) according to their bus and timing behavior:
+    #
+    #   1. CMD["PRE"] (0b011): Precharge Prerequisite
+    #      - `dfi.address[10] == 0`: Single-Bank Precharge (`PRE`)
+    #      - `dfi.address[10] == 1`: All-Bank Precharge (`PREA`)
+    #
+    #   2. CMD["ACT"] (0b010): Activate Prerequisite
+    #      - `llm_mode == 0` or `is_all_banks == 0`: Single-Bank Activate (`ACT-1`, `ACT-2`)
+    #      - `llm_mode == 1` and `is_all_banks == 1`: All-Bank Activate (`PIM_ACTAB-1`, `PIM_ACTAB-2`)
+    #
+    #   3. CMD["WR"]  (0b101): External DQ Write Transfers (triggers `wrdata_en` & `wck_sync("WR")`)
+    #      - `llm_mode == 0`: Standard LPDDR5 `WR16` or `MWR`
+    #      - `llm_mode == 1`: Differentiated by `uop` (`dfi.pim_cmd[19:23]`) into:
+    #          * `PIMOp.WR_SBK`  (Single-Bank Write from SBUF)
+    #          * `PIMOp.WR_ABK`  (All-Bank Broadcast Write from SBUF with `laneid`)
+    #          * `PIMOp.WR_BIAS` (Write to PIM PU Accumulation Registers with `regid`)
+    #          * `PIMOp.WR_GB`   (Write to Global Buffer SRAM with `gb`)
+    #
+    #   4. CMD["RD"]  (0b100): External DQ Reads AND Internal Compute/Copy Commands (`cas=1, we=0`)
+    #      - `llm_mode == 0`: Standard LPDDR5 `RD16` (with `wck_sync("RD")`)
+    #      - `llm_mode == 1`: Differentiated by `uop` (`dfi.pim_cmd[19:23]`) into:
+    #          a) External DQ Reads (with `CAS` cmd1 & `wck_sync("RD")`):
+    #             * `PIMOp.RD_SBK`    (Single-Bank Read to SBUF)
+    #             * `PIMOp.RD_MAC`    (Read PIM PU Accumulation Registers to SBUF)
+    #          b) Internal PIM Compute/Copy Commands (NO `CAS` cmd1, NO `wck_sync`, DQ idle):
+    #             * `PIMOp.NOP`       (No Operation)
+    #             * `PIMOp.COPY_BKGB` (2-cycle CA command: Copy Bank to Global Buffer)
+    #             * `PIMOp.COPY_GBBK` (2-cycle CA command: Copy Global Buffer to Bank)
+    #             * `PIMOp.MAC_ABK`   (2-cycle CA command: All-Bank MAC with `gb`, `opid`, `regid`)
+    #             * `PIMOp.EW_MUL`    (1-cycle CA command: All-Bank Element-Wise Multiply)
+    #             * `PIMOp.AF`        (2-cycle CA command: Activation Function with `afid`, `regid`)
+
     Parameters
     ----------
     dfi_phase : Record(dfi.phase_description), in
@@ -144,25 +180,76 @@ class DFIPhaseAdapter(Module):
 
         # TODO: we don't actually need CAS command if WCK sync is on, but for now
         # send it to avoid problems when tracking module timings
+        
+        has_pim  = hasattr(dfi_phase, "pim_cmd")
         deselect = cmds("DES", "DES", valid=0)
+
+        std_act = cmds("ACT-1", "ACT-2")
+        std_rd  = [*cmds("CAS", "RD16"), wck_sync("RD")]
+        std_wr  = Case(masked_write, {
+            0: [*cmds("CAS", "WR16"), wck_sync("WR")],
+            1: [*cmds("CAS", "MWR"),  wck_sync("WR")],
+        })
+
+        if has_pim:
+            llm_mode     = dfi_phase.pim_cmd[23]
+            uop          = dfi_phase.pim_cmd[19:23]
+            is_all_banks = dfi_phase.is_all_banks
+
+            act_branch = If((llm_mode == 1) & (is_all_banks == 1),
+                cmds("PIM_ACTAB-1", "PIM_ACTAB-2")
+            ).Else(
+                std_act
+            )
+            rd_branch = If(llm_mode == 1,
+                Case(uop, {
+                    # External DQ Reads (with CAS cmd1 & wck_sync("RD"))
+                    PIMOp.RD_SBK:    [*cmds("CAS", "PIM_RD_SBK"), wck_sync("RD")],
+                    PIMOp.RD_MAC:    [*cmds("CAS", "PIM_RD_MAC"), wck_sync("RD")],
+                    # Internal PIM Compute/Copy Commands (NO CAS cmd1, NO wck_sync, DQ idle)
+                    PIMOp.NOP:       cmds("NOP"),
+                    PIMOp.COPY_BKGB: cmds("PIM_COPY_BKGB-1", "PIM_COPY_BKGB-2"),
+                    PIMOp.COPY_GBBK: cmds("PIM_COPY_GBBK-1", "PIM_COPY_GBBK-2"),
+                    PIMOp.MAC_ABK:   cmds("PIM_MAC_ABK-1", "PIM_MAC_ABK-2"),
+                    PIMOp.EW_MUL:    cmds("PIM_EW_MUL"),
+                    PIMOp.AF:        cmds("PIM_AF-1", "PIM_AF-2"),
+                    "default":       deselect,
+                })
+            ).Else(
+                std_rd
+            )
+            wr_branch = If(llm_mode == 1,
+                Case(uop, {
+                    # External DQ Writes (with CAS cmd1 & wck_sync("WR"))
+                    PIMOp.WR_SBK:  [*cmds("CAS", "PIM_WR_SBK"), wck_sync("WR")],
+                    PIMOp.WR_ABK:  [*cmds("CAS", "PIM_WR_ABK"), wck_sync("WR")],
+                    PIMOp.WR_BIAS: [*cmds("CAS", "PIM_WR_BIAS"), wck_sync("WR")],
+                    PIMOp.WR_GB:   [*cmds("CAS", "PIM_WR_GB"), wck_sync("WR")],
+                    "default":     deselect,
+                })
+            ).Else(
+                std_wr
+            )
+        else:
+            act_branch = std_act
+            rd_branch  = std_rd
+            wr_branch  = std_wr
+
         self.comb += If(dfi_phase.cs_n == 0,
             Case(dfi_cmd(dfi_phase), {
-                CMD["ACT"]: cmds("ACT-1", "ACT-2"),
-                CMD["RD"]: [*cmds("CAS", "RD16"), wck_sync("RD")],
-                CMD["WR"]:  Case(masked_write, {
-                    0: [*cmds("CAS", "WR16"), wck_sync("WR")],
-                    1: [*cmds("CAS", "MWR"), wck_sync("WR")],
-                }),
+                CMD["ACT"]: act_branch,
+                CMD["RD"]:  rd_branch,
+                CMD["WR"]:  wr_branch,
                 CMD["PRE"]: cmds("PRE"),
                 CMD["REF"]: cmds("REF"),
                 CMD["ZQC"]: Case(dfi_phase.bank, {
                     SpecialCmd.MPC: cmds("MPC"),
                     SpecialCmd.MRR: [*cmds("CAS", "MRR"), wck_sync("RD")],
                     SpecialCmd.NOP: cmds("NOP"),
-                    "default": deselect,
+                    "default":      deselect,
                 }),
                 CMD["MRS"]: cmds("MRW-1", "MRW-2"),
-                "default": deselect,
+                "default":  deselect,
             })
         )
 
@@ -178,6 +265,11 @@ class Command(Module):
     the command being actually sent over 2 CK cycles = 4 edges (e.g. ACT consists
     of ACTIVATE-1 and ACTIVATE-2).
 
+    Since LPDDR5 commands only use 7 bits of CA, LLM_MODE=1 reuses OP codes 
+    from existing LPDDR5 CA opcodes making it possible for LLM_MODE commands to 
+    appear identical to standard LPDDR5 commands. When PIM chip is in 
+    LLM_MODE (MRS register set), the PIM chip should know how to decode them differently.
+
     Attributes
     ----------
     dfi : Record(dfi.phase_description), in
@@ -191,6 +283,7 @@ class Command(Module):
     """
 
     TRUTH_TABLE = {
+        # Standard LPDDR5 Commands (LLM_MODE = 0) --------------------------------------------------
         "DES":   "X X X X X X X             | X X X X X X X",       # DESELECT
         "NOP":   "L L L L L L L             | X X X X X X X",       # NO OPERATION
         "PDE":   "L L L L L L H             | X X X X X X X",       # POWER DOWN
@@ -213,6 +306,25 @@ class Command(Module):
         "WFF":   "L L L L L H H             | L L L L L L L",       # WRITE FIFO
         "RFF":   "L L L L L H L             | L L L L L L L",       # READ FIFO
         "RDC":   "L L L L H L H             | L L L L L L L",       # READ DQ CALIBRATION
+
+        # PIM / CENT Mode Commands (LLM_MODE = 1, reusing LPDDR5 CA opcode headers) ----------------
+        "PIM_ACTAB-1":     "H H H R14-16 H  | H H H H R11-13",      # PIM ACTIVATE ALL BANKS-1 (since R17 is unused anyways, we use it to indicate ACTAB)
+        "PIM_ACTAB-2":     "H H L R7-10     | R0-6",                # PIM ACTIVATE ALL BANKS-2
+        "PIM_WR_SBK":      "L H L C0 C3-5   | BA0-3 C1-2 AP",       # PIM WRITE SINGLE BANK (0x02)
+        "PIM_RD_SBK":      "H L L C0 C3-5   | BA0-3 C1-2 AP",       # PIM READ SINGLE BANK (0x03)
+        "PIM_WR_ABK":      "L H H C0 C3-5   | LN0-3 C1-2 AP",       # PIM WRITE ALL BANKS (0x04)
+        "PIM_COPY_BKGB-1": "H L H C0 C3-5   | BA0-3 C1-2 AP",       # PIM COPY BANK TO GLOBAL BUFFER-1 (0x05)
+        "PIM_COPY_BKGB-2": "L L L L L L L   | GB0-5 L",             # PIM COPY BANK TO GLOBAL BUFFER-2 (0x05)
+        "PIM_COPY_GBBK-1": "L L L L H L H   | BA0-3 C0-2",          # PIM COPY GLOBAL BUFFER TO BANK-1 (0x06)
+        "PIM_COPY_GBBK-2": "L L L L C3-5    | GB0-5 L",             # PIM COPY GLOBAL BUFFER TO BANK-2 (0x06)
+        "PIM_WR_BIAS":     "L L L L L H H   | RG0-4 L L",           # PIM WRITE BIAS TO ACC REG (0x07)
+        "PIM_RD_MAC":      "L L L L L H L   | RG0-4 L L",           # PIM READ MAC FROM ACC REG (0x08)
+        "PIM_WR_GB":       "L L H L L L L   | GB0-5 L",             # PIM WRITE GLOBAL BUFFER (0x09)
+        "PIM_MAC_ABK-1":   "L L L H L H H   | C0-5 OPID",           # PIM MAC ALL BANKS-1 (0x0A)
+        "PIM_MAC_ABK-2":   "L L RG0-4       | GB0-5 L",             # PIM MAC ALL BANKS-2 (0x0A)
+        "PIM_EW_MUL":      "L L L H L H L   | C0-5 L",              # PIM ELEMENT-WISE MULTIPLY (0x0B)
+        "PIM_AF-1":        "L L L H H L L   | AF0-2 L L L L",       # PIM ACTIVATION FUNCTION-1 (0x0C)
+        "PIM_AF-2":        "L L L L L L L   | RG0-4 L L",           # PIM ACTIVATION FUNCTION-2 (0x0C)
     }
 
     def _parse_truth_table(self):
@@ -298,8 +410,24 @@ class Command(Module):
             "OP(\\d+)": lambda i: op[i], # mode register value, or operand for MPC
         }
 
+        if hasattr(self.dfi, "pim_cmd"):
+            pim_cmd = self.dfi.pim_cmd
+            gb      = pim_cmd[13:19]
+            regid   = pim_cmd[8:13]
+            laneid  = pim_cmd[4:8]
+            opid    = pim_cmd[3:4]
+            afid    = pim_cmd[0:3]
+            rules.update({
+                # PIM / CENT operand bit rules (extracted from dfi.pim_cmd):
+                "GB(\\d+)": lambda i: gb[i],      # global buffer index
+                "RG(\\d+)": lambda i: regid[i],   # accumulation register index
+                "LN(\\d+)": lambda i: laneid[i],  # special WR_ABK lane index
+                "OPID":     lambda: opid[0],      # MAC_ABK operation index (GEMV vs VECTOR dot PROD)
+                "AF(\\d+)": lambda i: afid[i],    # activation function select (0=SIGMOID, 1=TANH, 2=GELU, 3=RELU, 4=LEAKY_RELU)
+            })
+
         for pattern, value in rules.items():
-            m = re.match(pattern, bit)
+            m = re.fullmatch(pattern, bit)
             if m:
                 args = [int(g) for g in m.groups()]
                 return value(*args)
