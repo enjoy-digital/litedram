@@ -329,11 +329,16 @@ class ECP5DDRPHY(Module, AutoCSR):
                 o_DQSW270        = dqsw270,
                 o_DQSW           = dqsw
             )
+            # BURSTDET is asynchronous to SCLK (DQS domain): resynchronize it before the edge
+            # detection, otherwise the edge can be seen by burstdet_d but missed by burstdet_seen
+            # (depending on the routing), and read leveling then finds no window on this module.
+            burstdet_r = Signal()
             burstdet_d = Signal()
+            self.specials += MultiReg(burstdet, burstdet_r)
             self.sync += [
-                burstdet_d.eq(burstdet),
+                burstdet_d.eq(burstdet_r),
                 If(burstdet_clr,  self._burstdet_seen.status[i].eq(0)),
-                If(burstdet & ~burstdet_d, self._burstdet_seen.status[i].eq(1)),
+                If(burstdet_r & ~burstdet_d, self._burstdet_seen.status[i].eq(1)),
             ]
 
             # DQS ----------------------------------------------------------------------------------
