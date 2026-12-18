@@ -7,6 +7,8 @@ import unittest
 
 from migen import *
 from migen.fhdl.specials import Tristate
+from migen.fhdl.tools import list_signals
+from migen.genlib.cdc import MultiReg
 from migen.sim import run_simulation
 
 from litedram.phy.ecp5ddrphy import ECP5DDRPHY, ecp5ddrphy_with_ratio, RateCrossing
@@ -104,6 +106,39 @@ class TestECP5DDRPHY(unittest.TestCase):
         phy  = ecp5ddrphy_with_ratio(2)(test_ddr3_phy_settings.TestDDR3PHYSettings.get_pads(), sys_clk_freq=50e6)
         r    = rsts(phy.phy)
         self.assertTrue(len(r) > 0 and all(e is phy.init.reset for e in r))
+
+    def test_burstdet(self):
+        # BURSTDET (asynchronous to SCLK) only feeds its synchronizer, and each burst is reported by
+        # burstdet_seen until cleared.
+        pads = test_ddr3_phy_settings.TestDDR3PHYSettings.get_pads()
+        phy  = ECP5DDRPHY(pads, sys_clk_freq=50e6)
+        fragment  = phy.get_fragment()
+        burstdets = [p.expr for s in fragment.specials if isinstance(s, Instance) and s.of == "DQSBUFM"
+            for p in s.items if isinstance(p, Instance.Output) and p.name == "BURSTDET"]
+        synced    = [s.i for s in fragment.specials if isinstance(s, MultiReg)]
+        fragment.specials = set(s for s in fragment.specials if not isinstance(s, (Instance, Tristate)))
+        used      = list_signals(fragment.comb) | list_signals(fragment.sync)
+        self.assertEqual(len(burstdets), len(pads.dm))
+        for burstdet in burstdets:
+            self.assertTrue(any(burstdet is i for i in synced))
+            self.assertNotIn(burstdet, used)
+        seen = []
+        def generator():
+            for _ in range(2):
+                yield burstdets[0].eq(1)
+                yield
+                yield burstdets[0].eq(0)
+                for _ in range(8):
+                    yield
+                seen.append((yield phy._burstdet_seen.status))
+                yield phy._burstdet_clr.wr_stb.eq(1)
+                yield
+                yield phy._burstdet_clr.wr_stb.eq(0)
+                for _ in range(2):
+                    yield
+                seen.append((yield phy._burstdet_seen.status))
+        run_simulation(fragment, {"sys": generator()}, clocks=CLOCKS[1])
+        self.assertEqual(seen, [1, 0, 1, 0])
 
     def test_cmd_gearing_x1(self):
         # x1: CK and commands on ODDRX1F (no edge clock), CK from sys2x_ck, each command delayed by one
