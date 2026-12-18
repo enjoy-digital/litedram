@@ -75,10 +75,13 @@ class _CommandChooser(Module):
 
         self.arbiter = arbiter = RoundRobin(n, SP_CE)
         self.submodules += arbiter
-        choices = Array(valids[i] for i in range(n))
+        # Share a one-hot grant between command strobes and bank machine ready signals.
+        selected = [arbiter.grant == i for i in range(n)]
+        granted = Signal(n)
         self.comb += [
             arbiter.request.eq(valids),
-            cmd.valid.eq(choices[arbiter.grant])
+            granted.eq(Cat(*(valids[i] & selected[i] for i in range(n)))),
+            cmd.valid.eq(granted != 0),
         ]
 
         for name in ["a", "ba", "is_read", "is_write", "is_cmd"]:
@@ -86,18 +89,11 @@ class _CommandChooser(Module):
             self.comb += getattr(cmd, name).eq(choices[arbiter.grant])
 
         for name in ["cas", "ras", "we"]:
-            # we should only assert those signals when valid is 1
-            choices = Array(getattr(req, name) for req in requests)
-            self.comb += \
-                If(cmd.valid,
-                    getattr(cmd, name).eq(choices[arbiter.grant])
-                )
+            asserted = Cat(*(granted[i] & getattr(req, name) for i, req in enumerate(requests)))
+            self.comb += getattr(cmd, name).eq(asserted != 0)
 
         for i, request in enumerate(requests):
-            self.comb += \
-                If(cmd.valid & cmd.ready & (arbiter.grant == i),
-                    request.ready.eq(1)
-                )
+            self.comb += If(granted[i] & cmd.ready, request.ready.eq(1))
         # Arbitrate if a command is being accepted or if the command is not valid to ensure a valid
         # command is selected when cmd.ready goes high.
         self.comb += arbiter.ce.eq(cmd.ready | ~cmd.valid)
@@ -485,6 +481,8 @@ class Multiplexer(Module, AutoCSR):
             return r
 
         # Control FSM ------------------------------------------------------------------------------
+        # With separate choosers, want_activates already excludes ACT when tRRD or tFAW
+        # blocks it. The command chooser can stay ready in both READ and WRITE.
         self.submodules.fsm = fsm = FSM()
         fsm.act("READ",
             read_time_en.eq(1),
@@ -494,7 +492,7 @@ class Multiplexer(Module, AutoCSR):
             ).Else(
                 choose_cmd.want_cmds.eq(1),
                 choose_cmd.want_activates.eq(ras_allowed),
-                choose_cmd.cmd.ready.eq(~choose_cmd.activate() | ras_allowed),
+                choose_cmd.cmd.ready.eq(1),
                 choose_req.cmd.ready.eq(cas_allowed)
             ),
             steerer_sel(steerer, access="read"),
@@ -516,7 +514,7 @@ class Multiplexer(Module, AutoCSR):
             ).Else(
                 choose_cmd.want_cmds.eq(1),
                 choose_cmd.want_activates.eq(ras_allowed),
-                choose_cmd.cmd.ready.eq(~choose_cmd.activate() | ras_allowed),
+                choose_cmd.cmd.ready.eq(1),
                 choose_req.cmd.ready.eq(cas_allowed),
             ),
             steerer_sel(steerer, access="write"),
