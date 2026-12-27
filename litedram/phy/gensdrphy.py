@@ -17,7 +17,12 @@ from litedram.phy.dfi import *
 # Generic SDR PHY ----------------------------------------------------------------------------------
 
 class GENSDRPHY(Module):
-    def __init__(self, pads, sys_clk_freq=100e6, cl=None):
+    """Generic SDR PHY.
+
+    `extra_read_latency`: sys cycles added to read_latency, for boards/FPGAs where the round trip to
+    the SDRAM (IO delays + trace) does not fit in the default capture cycle.
+    """
+    def __init__(self, pads, sys_clk_freq=100e6, cl=None, extra_read_latency=0):
         pads        = PHYPadsCombiner(pads)
         addressbits = len(pads.a)
         bankbits    = len(pads.ba)
@@ -40,7 +45,7 @@ class GENSDRPHY(Module):
             rdphase       = 0,
             wrphase       = 0,
             cl            = cl,
-            read_latency  = cl + 1,
+            read_latency  = cl + 1 + extra_read_latency,
             write_latency = 0,
             with_dm       = with_dm,
         )

@@ -151,14 +151,15 @@ class TestGENSDRPHY(unittest.TestCase):
         # One WRITE then one READ through the pad registers: commands/data reach the pads one cycle
         # after the DFI; the DRAM registers the command from the pads and returns the read data CL
         # cycles later; the PHY registers it and flags rddata_valid: read_latency = CL + 1.
-        for cl in [2, 3]:
-            with self.subTest(cl=cl):
+        # With extra_read_latency, the read data reaches the PHY that many cycles later.
+        for cl, extra in [(2, 0), (3, 0), (2, 1), (3, 2)]:
+            with self.subTest(cl=cl, extra=extra):
                 pads  = self.get_pads()
-                phy   = GENSDRPHY(pads, sys_clk_freq=100e6, cl=cl)
+                phy   = GENSDRPHY(pads, sys_clk_freq=100e6, cl=cl, extra_read_latency=extra)
                 p0    = phy.dfi.p0
                 dq_o  = [None]*self.databits
                 dq_oe = [None]*self.databits
-                self.assertEqual(phy.settings.read_latency, cl + 1)
+                self.assertEqual(phy.settings.read_latency, cl + 1 + extra)
 
                 def pads_state():
                     r = {}
@@ -213,14 +214,14 @@ class TestGENSDRPHY(unittest.TestCase):
                     # Cycle 1: command on the pads, registered by the DRAM at the end of it; the DRAM
                     # drives DQ CL cycles later (cycle CL+1), the PHY registers DQ (cycle CL+2).
                     data = 0x1234
-                    for cycle in range(1, cl + 6):
-                        yield pads.dq.eq(data if cycle == cl + 1 else 0)
+                    for cycle in range(1, cl + extra + 6):
+                        yield pads.dq.eq(data if cycle == cl + 1 + extra else 0)
                         yield
                         if cycle == 1:
                             state = (yield from pads_state())
                             self.assertEqual({k: state[k] for k in ["cs_n", "ras_n", "cas_n", "we_n", "a", "ba", "dq_oe"]},
                                 dict(cs_n=0, ras_n=1, cas_n=0, we_n=1, a=0x5A, ba=1, dq_oe=0))
-                        if cycle == cl + 2:
+                        if cycle == cl + 2 + extra:
                             self.assertEqual((yield p0.rddata_valid), 1, cycle)
                             self.assertEqual((yield p0.rddata), data)
                         else:
