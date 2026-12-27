@@ -503,6 +503,15 @@ class IS42S16320(SDRModule):
     technology_timings = _TechnologyTimings(tREFI=64e6/8192, tWTR=(2, None), tCCD=(1, None), tRRD=None)
     speedgrade_timings = {"default": _SpeedgradeTimings(tRP=20, tRCD=20, tWR=20, tRFC=(None, 70), tFAW=None, tRAS=None)}
 
+class IS42VM16320G(SDRModule):
+    # geometry
+    nbanks = 4
+    nrows  = 8192
+    ncols  = 1024
+    # timings (slowest -75 speed grade)
+    technology_timings = _TechnologyTimings(tREFI=64e6/8192, tWTR=(2, None), tCCD=(1, None), tRRD=(None, 15))
+    speedgrade_timings = {"default": _SpeedgradeTimings(tRP=22.5, tRCD=22.5, tWR=15, tRFC=(None, 80), tFAW=None, tRAS=45)}
+
 class IS42S32800J6(SDRModule):
     # geometry
     nbanks = 4
