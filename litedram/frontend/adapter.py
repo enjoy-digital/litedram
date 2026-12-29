@@ -389,6 +389,19 @@ class LiteDRAMNativePortUpConverter(Module):
             wdata_accept  = Signal()
             wdata_last    = Signal()
 
+            # The final wide word must transfer both command and data. A buffered
+            # destination can take the data first while the FSM is waiting in CMD.
+            port_from.wdata_last_done = Signal()
+            cmd_stalled = Signal()
+            last_data   = Signal()
+            data_early  = Signal()
+            self.comb += [
+                cmd_stalled.eq(port_to.cmd.valid & port_to.cmd.we & ~port_to.cmd.ready),
+                last_data.eq(port_to.wdata.valid & port_to.wdata.ready & port_to.wdata.last),
+                port_from.wdata_last_done.eq((last_data | data_early) & ~cmd_stalled),
+            ]
+            self.sync += data_early.eq((last_data | data_early) & cmd_stalled)
+
             wdata_order_cases = {}
             wdata_store_cases = {}
             for i in range(ratio):
@@ -411,6 +424,8 @@ class LiteDRAMNativePortUpConverter(Module):
                 wdata_buffer.sink.valid.eq(wdata_pending),
                 wdata_buffer.sink.data.eq(wdata_data),
                 wdata_buffer.sink.we.eq(wdata_we),
+                # Carry the end of the burst with its wide word through backpressure.
+                wdata_buffer.sink.last.eq(cmd_last),
                 Case(wdata_count, wdata_order_cases),
                 wdata_fifo.source.ready.eq(cmd_buffer.source.valid & cmd_buffer.source.we
                                            & ~wdata_pending),

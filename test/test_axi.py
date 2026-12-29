@@ -10,8 +10,12 @@ import random
 from migen import *
 
 from litedram.common import *
+from litedram.core.controller import LiteDRAMController
+from litedram.core.crossbar import LiteDRAMCrossbar
 from litedram.frontend.adapter import LiteDRAMNativePortConverter
 from litedram.frontend.axi import *
+from litedram.modules import MT41K128M16
+from litedram.phy.model import SDRAMPHYModel
 
 from test.common import *
 
@@ -337,14 +341,21 @@ class TestAXI(unittest.TestCase):
         self.assertEqual(self.unreserved_wdata_errors, 0)
 
     def _axi2native_single_writes(self, writes, w_buffer_depth=16, with_read_modify_write=False,
-        mem_init=[], w_delay=0, aw_delay=0, b_ready_delay=0, ncycles=1000):
+        mem_init=[], w_delay=0, aw_delay=0, b_ready_delay=0, ncycles=1000, dram_width=32,
+        first_b=None):
         # Issue single-beat writes with independent AW/W timings and return (B IDs, memory).
         axi_port  = LiteDRAMAXIPort(data_width=32, address_width=32, id_width=8)
         dram_port = LiteDRAMNativePort("both", 32, 32)
         dut       = LiteDRAMAXI2Native(axi_port, dram_port,
             w_buffer_depth         = w_buffer_depth,
             with_read_modify_write = with_read_modify_write)
-        mem       = DRAMMemory(32, 1024, init=mem_init)
+        if dram_width != 32:
+            # Connect the bridge before attaching the up-converter.
+            narrow = LiteDRAMNativePort("both", 32, 32)
+            dut.comb += dram_port.connect(narrow)
+            dram_port = LiteDRAMNativePort("both", 32, dram_width)
+            dut.submodules.converter = LiteDRAMNativePortConverter(narrow, dram_port)
+        mem = DRAMMemory(dram_width, 1024, init=mem_init)
         b_ids     = []
 
         def aw_generator():
@@ -379,6 +390,8 @@ class TestAXI(unittest.TestCase):
             yield axi_port.b.ready.eq(0)
             for _ in range(b_ready_delay):
                 yield
+                if first_b is not None and not first_b and (yield axi_port.b.valid):
+                    first_b.append(mem.mem[writes[0][0]//(dram_width//8)])
             yield axi_port.b.ready.eq(1)
             for _ in range(ncycles):
                 yield
@@ -409,6 +422,19 @@ class TestAXI(unittest.TestCase):
                     self.assertEqual(b_ids, [_id for _, _, _, _id in writes])
                     for addr, data, _, _ in writes:
                         self.assertEqual(mem.mem[addr//4], data)
+
+    def test_axi2native_b_backpressure_up_converted(self):
+        # More bursts than response slots, including partial read-modify-writes.
+        first_b = []
+        initial = (1 << 128) - 1
+        writes = [(16*i, 0x100 + i, 0x3, 7 - i) for i in range(5)]
+        expected = [(initial & ~0xffff) | data for _, data, _, _ in writes]
+        b_ids, mem = self._axi2native_single_writes(writes, w_buffer_depth=2,
+            with_read_modify_write=True, b_ready_delay=200, dram_width=128,
+            mem_init=[initial]*5, first_b=first_b)
+        self.assertEqual(first_b, expected[:1])
+        self.assertEqual(b_ids, [7, 6, 5, 4, 3])
+        self.assertEqual(mem.mem[:5], expected)
 
     def test_axi2native_b_backpressure_rmw_partial(self):
         # Same with partial writes going through the Read-Modify-Write path.
@@ -462,7 +488,8 @@ class TestAXI(unittest.TestCase):
         self.assertEqual(mem.mem[17], 0x02020202)
         self.assertEqual(mem.mem[18], 0x112233dd)
 
-    def _axi2native_rmw_burst(self, data_width, beats, addr=0x40):
+    def _axi2native_rmw_burst(self, data_width, beats, addr=0x40,
+        with_read_modify_write=True, write_handler=DRAMMemory.write_handler):
         # Issue one INCR burst on a port converted to 128-bit and return the memory: read-modify-write
         # has to get its read data back in the middle of a burst, with the up-converter gathering.
         class DUT(Module):
@@ -471,7 +498,8 @@ class TestAXI(unittest.TestCase):
                 self.port = LiteDRAMNativePort("both", 20, data_width)
                 self.dram = LiteDRAMNativePort("both", 20, 128)
                 self.submodules.converter = LiteDRAMNativePortConverter(self.port, self.dram)
-                self.submodules.bridge    = LiteDRAMAXI2Native(self.axi, self.port, with_read_modify_write=True)
+                self.submodules.bridge    = LiteDRAMAXI2Native(self.axi, self.port,
+                    with_read_modify_write=with_read_modify_write)
 
         dut      = DUT()
         mem_init = [0x0f0e0d0c_0b0a0908_07060504_03020100 + i*(1 << 124) for i in range(8)]
@@ -501,15 +529,13 @@ class TestAXI(unittest.TestCase):
             yield
             while not (yield dut.axi.b.valid):
                 yield
-            yield dut.axi.b.ready.eq(0)
-            for _ in range(32):
-                yield
+            # The final write must already be visible at the B handshake.
             done.append(True)
 
         run_simulation(dut, [
             generator(),
             mem.read_handler(dut.dram),
-            mem.write_handler(dut.dram),
+            write_handler(mem, dut.dram),
             timeout_generator(2000),
         ])
         self.assertTrue(done)
@@ -528,6 +554,90 @@ class TestAXI(unittest.TestCase):
         self.assertEqual(
             [word.to_bytes(16, "little") for word in mem],
             [bytes(expected[i*16:(i + 1)*16]) for i in range(len(mem))])
+
+    def test_axi2native_cross_port_visibility(self):
+        # Issue #519: a read on another port immediately after B must see both wide words.
+        class SmallDDR3(MT41K128M16):
+            nrows, ncols = 16, 128
+
+        dut = Module()
+        module = SmallDDR3(100e6, "1:4")
+        module.geom_settings.addressbits = 11 # Keep A10 for precharge-all.
+        dut.submodules.phy = SDRAMPHYModel(module, data_width=16, clk_freq=100e6, verbosity=0)
+        dut.submodules.ctrl = LiteDRAMController(dut.phy.settings, module.geom_settings,
+            module.timing_settings, 100e6)
+        dut.comb += dut.ctrl.dfi.connect(dut.phy.dfi)
+        dut.submodules.crossbar = LiteDRAMCrossbar(dut.ctrl.interface)
+        writer, reader = [LiteDRAMAXIPort(data_width=64, address_width=32, id_width=8) for _ in range(2)]
+        for axi in [writer, reader]:
+            dut.submodules += LiteDRAMAXI2Native(axi, dut.crossbar.get_port(data_width=64), w_buffer_depth=4)
+
+        def send(channel):
+            yield channel.valid.eq(1)
+            yield
+            while not (yield channel.ready):
+                yield
+            yield channel.valid.eq(0)
+
+        def generator():
+            for channel in [writer.aw, reader.ar]:
+                yield channel.addr.eq(0x5c88) # Last 64-bit lane of a 128-bit word.
+                yield channel.size.eq(3)
+                yield channel.burst.eq(BURST_INCR)
+                yield channel.len.eq(1)
+            yield from send(writer.aw)
+            values = [0x12345678, 0xabcdef01]
+            for i, value in enumerate(values):
+                yield writer.w.data.eq(value)
+                yield writer.w.strb.eq(0xff)
+                yield writer.w.last.eq(i == 1)
+                yield from send(writer.w)
+            yield writer.b.ready.eq(1)
+            yield
+            while not (yield writer.b.valid):
+                yield
+            yield from send(reader.ar)
+            yield reader.r.ready.eq(1)
+            for i, value in enumerate(values):
+                yield
+                while not (yield reader.r.valid):
+                    yield
+                self.assertEqual((yield reader.r.data), value)
+                self.assertEqual((yield reader.r.last), i == 1)
+
+        run_simulation(dut, [generator(), timeout_generator(1000)])
+
+    def test_axi2native_write_response_up_converted(self):
+        # A buffered destination can take data while the command is stalled.
+        @passive
+        def data_first(mem, port):
+            while True:
+                yield port.wdata.ready.eq(1)
+                yield
+                while not (yield port.wdata.valid):
+                    yield
+                data = (yield port.wdata.data)
+                we   = (yield port.wdata.we)
+                yield port.wdata.ready.eq(0)
+                for _ in range(4):
+                    yield
+                yield port.cmd.ready.eq(1)
+                yield
+                self.assertTrue((yield port.cmd.valid) and (yield port.cmd.we))
+                mem._write((yield port.cmd.addr), data, we)
+                yield port.cmd.ready.eq(0)
+
+        # A two-beat burst crossing a 128-bit word boundary must wait for both writes.
+        for width in [32, 64]:
+            for handler in [DRAMMemory.write_handler, data_first]:
+                with self.subTest(width=width, handler=handler.__name__):
+                    nbytes = width//8
+                    strb   = (1 << nbytes) - 1
+                    beats  = [(0x12345678, strb), (0xabcdef01, strb)]
+                    mem, _ = self._axi2native_rmw_burst(width, beats, addr=0x50 - nbytes,
+                        with_read_modify_write=False, write_handler=handler)
+                    self.assertEqual(mem[4] >> (128 - width), beats[0][0])
+                    self.assertEqual(mem[5] & (2**width - 1), beats[1][0])
 
     def test_axi2native_rmw_burst_up_converted(self):
         # A partial beat that isn't the last of its burst used to hang: its read stayed in the

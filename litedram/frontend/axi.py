@@ -83,15 +83,15 @@ class LiteDRAMAXI2NativeW(Module):
         self.submodules.w_buffer = w_buffer
 
         # Write ID Buffer & Response ---------------------------------------------------------------
+        self.port       = port
+        self.write_done = Signal()
         id_buffer   = stream.SyncFIFO([("id", axi.id_width)], buffer_depth)
         resp_buffer = stream.SyncFIFO([("id", axi.id_width), ("resp", 2)], buffer_depth)
         self.submodules += id_buffer, resp_buffer
         self.comb += [
             id_buffer.sink.valid.eq(aw.valid & aw.first & aw.ready),
             id_buffer.sink.id.eq(aw.id),
-            If(w_buffer.source.valid &
-               w_buffer.source.last &
-               w_buffer.source.ready,
+            If(self.write_done,
                 resp_buffer.sink.valid.eq(1),
                 resp_buffer.sink.resp.eq(RESP_OKAY),
                 resp_buffer.sink.id.eq(id_buffer.source.id),
@@ -299,6 +299,15 @@ class LiteDRAMAXI2NativeW(Module):
                     NextState("IDLE")
                 )
             )
+
+    def do_finalize(self):
+        # Resolve after construction so the up-converter can be added after the bridge.
+        # Wait for its final wide transfer before allowing another port to read the data.
+        done = self.port.get_wdata_last_done()
+        if done is None:
+            w = self.w_buffer.source
+            done = w.valid & w.last & w.ready
+        self.comb += self.write_done.eq(done)
 
 # LiteDRAMAXI2NativeR ------------------------------------------------------------------------------
 
