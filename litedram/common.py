@@ -358,6 +358,10 @@ class LiteDRAMNativePort(Settings):
         self.flush = Signal()
         self.lock  = Signal()
 
+        # An up-converter accepts write data before it reaches the wide port.
+        self.wdata_last_done = None
+        self._wdata_target   = None
+
         self.cmd   = stream.Endpoint(cmd_description(address_width))
         self.wdata = stream.Endpoint(wdata_description(data_width))
         self.rdata = stream.Endpoint(rdata_description(data_width))
@@ -381,7 +385,14 @@ class LiteDRAMNativePort(Settings):
         else:
             return self.cmd.addr[:cba_shift]
 
+    def get_wdata_last_done(self):
+        # Follow only direct connections, never a CDC or another buffer.
+        if self.wdata_last_done is not None or self._wdata_target is None:
+            return self.wdata_last_done
+        return self._wdata_target.get_wdata_last_done()
+
     def connect(self, port):
+        self._wdata_target = port
         return [
             self.cmd.connect(port.cmd),
             self.wdata.connect(port.wdata),

@@ -171,6 +171,11 @@ The responses are always OKAY and the bridge does not reorder transactions. Read
 reads the word, merges the written bytes and writes it back whole. A memory that only takes full
 words needs it, such as a DFI ECC core or a port ECC.
 
+With a native up-converter directly on the crossbar, the bridge waits for the final wide write
+command and data before returning the write response. Another port on the controller clock can
+then read the updated data. This does not cover a clock crossing or further buffering after the
+up-converter.
+
 In a LiteX SoC, `add_sdram` connects a CPU with an AXI memory bus through this bridge, with an AXI
 width converter when the widths differ.
 
